@@ -135,11 +135,24 @@ class EtimsInvoiceController extends Controller
         return $this->queueSubmission($invoice);
     }
 
-    public function creditNoteStatus(Request $request, string $creditNoteId): JsonResponse
+    public function creditNoteStatus(Request $request, string $creditNoteId, EtimsCreditNoteService $creditNoteService): JsonResponse
     {
         abort_unless($this->hasPermission($request, 'can_view_invoices', $this->resolveActiveCompanyId()), 403, 'Unauthorized');
         $companyId = (string) $this->resolveEtimsCompany($request)->id;
         $creditNote = CreditNote::where('company_id', $companyId)->findOrFail($creditNoteId);
+
+        // Like the invoice: while KRA has it queued (or signed without receipt numbers), each
+        // poll asks eTIMS for the result.
+        $needsReceiptDetails = $creditNote->etims_status === 'completed'
+            && (! $creditNote->etims_serial_number || ! $creditNote->etims_invoice_number || ! $creditNote->etims_internal_data);
+        if (($creditNote->etims_status === 'submitted' || $needsReceiptDetails) && $creditNote->etims_sale_id) {
+            try {
+                $creditNoteService->refresh($creditNote);
+                $creditNote->refresh();
+            } catch (\Throwable) {
+                // Stays submitted; the next poll retries.
+            }
+        }
 
         return response()->json([
             'invoice_id' => $creditNote->id,
@@ -152,6 +165,12 @@ class EtimsInvoiceController extends Controller
             'etims_signature' => $creditNote->etims_signature,
             'etims_qr_url' => $creditNote->etims_qr_url,
             'etims_trader_invoice_number' => $creditNote->etims_trader_invoice_number,
+            'etims_receipt_number' => $creditNote->etims_receipt_number,
+            'etims_serial_number' => $creditNote->etims_serial_number,
+            'etims_invoice_number' => $creditNote->etims_invoice_number,
+            'etims_receipt_date' => $creditNote->etims_receipt_date,
+            'etims_receipt_time' => $creditNote->etims_receipt_time,
+            'etims_internal_data' => $creditNote->etims_internal_data,
             'etims_submitted_at' => $creditNote->etims_submitted_at?->toIso8601String(),
             'etims_synced_at' => $creditNote->etims_synced_at?->toIso8601String(),
             'etims_last_error' => $creditNote->etims_last_error,

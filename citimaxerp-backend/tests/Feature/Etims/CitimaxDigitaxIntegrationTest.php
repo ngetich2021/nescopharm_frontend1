@@ -210,6 +210,7 @@ class CitimaxDigitaxIntegrationTest extends TestCase
         $this->assertSame('pending', $result->status, $result->errorMessage ?? '');
         $request = Http::recorded()[0][0];
         $this->assertSame('R', $request->data()['receipt_type_code']);
+        $this->assertSame('02', $request->data()['payment_type_code'], 'A credit sale goes to KRA as 02 Credit, not 01 Cash');
         $this->assertSame('original-sale-1', $request->data()['sale_id']);
         $this->assertSame('CMX-ETIMS-0001', $request->data()['original_trader_invoice_number']);
         $this->assertSame('digitax-item-credit-1', $request->data()['items'][0]['id']);
@@ -230,6 +231,59 @@ class CitimaxDigitaxIntegrationTest extends TestCase
         $creditNote->refresh();
         $this->assertSame('completed', $creditNote->etims_status);
         $this->assertSame('KRA-CREDIT-SIGNATURE', $creditNote->etims_signature);
+    }
+
+    public function test_queued_credit_note_reads_back_its_kra_signature(): void
+    {
+        $this->createConfig('test-credit-refresh-key');
+        [$product, $invoice] = $this->createInvoiceFixture();
+        EtimsItemRegistration::create([
+            'company_id' => $this->companyId,
+            'product_id' => $product->id,
+            'digitax_item_id' => 'digitax-item-credit-2',
+            'item_code' => 'KE3NTXU0000003',
+            'tax_type_code' => 'B',
+            'sync_status' => EtimsItemRegistration::STATUS_SYNCED,
+        ]);
+        $invoice->update(['etims_status' => 'completed', 'etims_sale_id' => 'original-sale-2']);
+        $creditNote = CreditNote::create([
+            'credit_note_number' => 'CMX-CN-0002', 'company_id' => $this->companyId, 'invoice_id' => $invoice->id,
+            'created_by' => $this->userId, 'status' => 'draft', 'credit_note_date' => '2026-09-13',
+            'subtotal' => 100, 'tax_amount' => 16, 'discount_amount' => 0, 'total_amount' => 116,
+            'amount_applied' => 0, 'amount_refunded' => 0, 'balance_amount' => 116, 'currency' => 'KES',
+        ]);
+        CreditNoteLineItem::create([
+            'credit_note_id' => $creditNote->id, 'product_id' => $product->id, 'description' => 'Reversal',
+            'quantity' => 1, 'unit' => 'service', 'unit_price' => 100, 'discount_amount' => 0, 'tax_rate' => 16,
+            'metadata' => ['etims_tax_type_code' => 'B'],
+        ]);
+
+        Http::fake([
+            'https://api.digitax.tech/ke/v2/credit-notes/digitax-credit-2' => Http::response([
+                'id' => 'digitax-credit-2',
+                'status' => 'COMPLETED',
+                'receipt_signature' => 'KRA-CN-SIG-2',
+                'etims_url' => 'https://etims.kra.go.ke/receipt/cn-2',
+                'serial_number' => 'KRACU0400506708',
+                'invoice_number' => '512',
+                'internal_data' => 'INTERNAL-2',
+            ]),
+            'https://api.digitax.tech/ke/v2/credit-notes' => Http::response([
+                'id' => 'digitax-credit-2', 'status' => 'PENDING', 'trader_invoice_number' => 'CMX-CN-0002',
+            ], 201),
+        ]);
+
+        $service = app(EtimsCreditNoteService::class);
+        $this->assertSame('pending', $service->submit($creditNote)->status);
+        $this->assertSame('submitted', $creditNote->fresh()->etims_status);
+
+        $service->refresh($creditNote->fresh());
+
+        $creditNote->refresh();
+        $this->assertSame('completed', $creditNote->etims_status);
+        $this->assertSame('KRA-CN-SIG-2', $creditNote->etims_signature);
+        $this->assertSame('KRACU0400506708', $creditNote->etims_serial_number);
+        $this->assertSame('512', $creditNote->etims_invoice_number);
     }
 
     private function createConfig(string $apiKey): CompanyEtimsConfig
@@ -284,7 +338,6 @@ class CitimaxDigitaxIntegrationTest extends TestCase
             'balance_amount' => 1160,
             'currency' => 'KES',
             'exchange_rate' => 1,
-            'metadata' => ['etims_payment_type' => '01'],
         ]));
         DB::statement('UPDATE invoices SET etims_requested = TRUE WHERE id = ?', [$invoice->id]);
         $invoice->refresh();

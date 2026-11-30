@@ -149,6 +149,51 @@ class EtimsCreditNoteService
         return $result;
     }
 
+    /**
+     * Ask eTIMS for a raised credit note's result: while it is "submitted" (queued at KRA) or
+     * signed but missing its receipt numbers. Without this a queued credit note never got its
+     * KRA signature, QR or CU numbers on Citimax.
+     */
+    public function refresh(CreditNote $creditNote): ?SaleSubmission
+    {
+        if (! $creditNote->etims_sale_id) {
+            return null;
+        }
+        $company = Company::find($creditNote->company_id);
+        $provider = $company ? $this->registry->forCompany($company) : null;
+        if (! $provider || ! method_exists($provider, 'refreshCreditNoteSubmission')) {
+            return null;
+        }
+
+        $result = $provider->refreshCreditNoteSubmission(
+            $company,
+            $this->invoiceAdapter($creditNote->loadMissing(['lineItems.product', 'customer'])),
+        );
+
+        if ($result->status === 'completed') {
+            $creditNote->update(array_merge([
+                'etims_status' => 'completed',
+                'etims_sale_id' => $result->regulatorSaleId ?? $creditNote->etims_sale_id,
+                'etims_signature' => $result->signature ?? $creditNote->etims_signature,
+                'etims_qr_url' => $result->qrUrl ?? $creditNote->etims_qr_url,
+                'etims_trader_invoice_number' => $result->traderInvoiceNumber ?? $creditNote->etims_trader_invoice_number,
+                'etims_synced_at' => now(),
+                'etims_lock_state' => null,
+                'etims_lock_acquired_at' => null,
+                'etims_last_error' => null,
+            ], $this->receiptArtifacts($result->raw)));
+        } elseif ($result->status === 'failed' && $creditNote->etims_status === 'submitted'
+            && ! in_array($result->statusCode, [null, 404, 405, 429, 500, 502, 503, 504], true)) {
+            // KRA refused the queued credit note: show why and let them retry.
+            $creditNote->update([
+                'etims_status' => 'failed',
+                'etims_last_error' => $result->errorMessage,
+            ]);
+        }
+
+        return $result;
+    }
+
     private function invoiceAdapter(CreditNote $creditNote): Invoice
     {
         $invoice = new Invoice();

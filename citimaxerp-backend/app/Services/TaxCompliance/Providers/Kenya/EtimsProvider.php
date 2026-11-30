@@ -423,6 +423,26 @@ class EtimsProvider implements TaxComplianceProvider
 
     public function refreshSaleSubmission(Company $company, Invoice $invoice): SaleSubmission
     {
+        return $this->refreshFrom($company, $invoice, '/sales/');
+    }
+
+    /**
+     * Read back a raised credit note (its KRA signature, QR and receipt numbers arrive after
+     * eTIMS signs it). DigiTax keeps credit notes under /credit-notes; fall back to /sales,
+     * where its sale-shaped transactions also live.
+     */
+    public function refreshCreditNoteSubmission(Company $company, Invoice $creditNote): SaleSubmission
+    {
+        $result = $this->refreshFrom($company, $creditNote, '/credit-notes/');
+        if ($result->status === 'failed' && in_array($result->statusCode, [404, 405], true)) {
+            return $this->refreshFrom($company, $creditNote, '/sales/');
+        }
+
+        return $result;
+    }
+
+    private function refreshFrom(Company $company, Invoice $invoice, string $path): SaleSubmission
+    {
         $config = $this->requireConfig($company);
         $clientRequestId = $invoice->etims_client_request_id ?: (string) Str::uuid();
 
@@ -433,9 +453,9 @@ class EtimsProvider implements TaxComplianceProvider
         try {
             $response = $this->client->get(
                 $config,
-                '/sales/'.$invoice->etims_sale_id,
+                $path.$invoice->etims_sale_id,
                 [],
-                'sale.status',
+                $path === '/sales/' ? 'sale.status' : 'credit_note.status',
                 $clientRequestId,
             );
         } catch (\Throwable $e) {
@@ -651,13 +671,26 @@ class EtimsProvider implements TaxComplianceProvider
             'customer_tin' => $customerTin,
             'customer_name' => $invoice->customer?->display_name,
             'trader_invoice_number' => $invoice->invoice_number,
-            'payment_type_code' => $invoice->metadata['etims_payment_type'] ?? '01', // default cash
+            'payment_type_code' => self::paymentTypeCode($invoice),
             'invoice_status_code' => '02', // approved
             'callback_url' => $this->callbackUrl($config),
             'invoice_details' => $invoice->notes,
             'is_tax_exempt' => (float) $invoice->tax_amount === 0.0,
             'items' => $lines,
         ], static fn ($value) => $value !== null);
+    }
+
+    /**
+     * KRA payment type (01 Cash, 02 Credit, 03 Cash/Credit, 04 Bank Cheque, 05 Card, 06 Mobile
+     * Money, 07 Other). Citimax sells on account (the customer pays later by cheque/bank), so a
+     * sale goes as 02 Credit unless the invoice names its own type in metadata.etims_payment_type.
+     * It used to default to 01 Cash, so credit sales showed as Cash on KRA.
+     */
+    public static function paymentTypeCode(Invoice $invoice): string
+    {
+        $code = (string) ($invoice->metadata['etims_payment_type'] ?? '');
+
+        return preg_match('/^0[1-7]$/', $code) ? $code : '02';
     }
 
     private function callbackUrl(CompanyEtimsConfig $config): ?string
@@ -815,6 +848,8 @@ class EtimsProvider implements TaxComplianceProvider
         // being reversed.
         $payload = array_merge($this->buildSalePayload($config, $creditNote), [
             'receipt_type_code' => 'R',
+            // A credit note carries the payment type of the sale it reverses.
+            'payment_type_code' => self::paymentTypeCode($originalInvoice),
             'returned_date' => optional($creditNote->invoice_date)->format('Y-m-d'),
             'sale_id' => $originalInvoice->etims_sale_id,
             'original_trader_invoice_number' => $originalInvoice->etims_trader_invoice_number
