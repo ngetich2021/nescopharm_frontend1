@@ -65,10 +65,11 @@ class EtimsStaysOutUntilLiveTest extends TestCase
 
         $this->postJson("/api/credit-notes/{$creditNote->id}/issue")->assertOk();
 
+        // Issuing never touches eTIMS (26/11/2026): the credit goes ahead and nothing goes to KRA.
+        // Its eTIMS state is left as it was; "Raise on eTIMS" accepts a failed one.
         $creditNote->refresh();
         $this->assertContains($creditNote->status, ['issued', 'applied']);
-        $this->assertNull($creditNote->etims_status);
-        $this->assertNull($creditNote->etims_last_error);
+        $this->assertSame('failed', $creditNote->etims_status);
         Http::assertNothingSent();
     }
 
@@ -123,14 +124,33 @@ class EtimsStaysOutUntilLiveTest extends TestCase
         Bus::assertDispatched(SubmitStockMovementJob::class);
     }
 
-    public function test_when_live_an_unsigned_invoice_holds_its_credit_note(): void
+    public function test_when_live_issuing_a_credit_note_never_waits_for_etims(): void
     {
         $this->config('live', '2026-10-30');
         $creditNote = $this->creditNote($this->invoice(['invoice_date' => '2026-11-01']));
 
-        $this->postJson("/api/credit-notes/{$creditNote->id}/issue")->assertStatus(422);
+        // Nothing goes to KRA by itself, even on Live: the credit note is credited at once.
+        $this->postJson("/api/credit-notes/{$creditNote->id}/issue")->assertOk();
 
-        $this->assertSame('draft', $creditNote->fresh()->status);
+        $creditNote->refresh();
+        $this->assertContains($creditNote->status, ['issued', 'applied']);
+        $this->assertNull($creditNote->etims_status);
+        Http::assertNothingSent();
+    }
+
+    public function test_when_live_raise_on_etims_waits_for_a_signed_invoice(): void
+    {
+        $this->config('live', '2026-10-30');
+        $creditNote = $this->creditNote($this->invoice(['invoice_date' => '2026-11-01']));
+        $this->postJson("/api/credit-notes/{$creditNote->id}/issue")->assertOk();
+
+        // Clicking "Raise on eTIMS" before its invoice is KRA-signed is refused with the reason.
+        $this->postJson("/api/etims/credit-notes/{$creditNote->id}/retry")
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('etims_status');
+
+        $this->assertNotSame('completed', $creditNote->fresh()->etims_status);
+        Http::assertNothingSent();
     }
 
     public function test_when_live_an_invoice_from_before_go_live_does_not_hold_its_credit_note(): void
