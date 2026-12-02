@@ -753,10 +753,21 @@ class OrderController extends Controller
             && $order->orderItems()->get()->map(fn ($i) => $lineKey($i->toArray()))->sort()->values()->all()
                 !== collect($items)->map($lineKey)->sort()->values()->all();
 
-        // A dispatched current sale ships what its dispatch lists, so its lines can't change under it.
-        // (A past sale's dispatch is rewritten to match instead.)
+        // On an order unlocked for a price fix (company setting "order_price_edit_unlocked",
+        // {"order_ids": [...]}, set per order on request - NSK/0413 on 02/12/2026): same products,
+        // quantities and units, only prices / VAT differ, so nothing shipped changes and the lines are
+        // repriced in place (dispatch links, batches and stock stay as they are).
+        $unlocked = \App\Models\CompanySetting::getSettingValue($order->company_id, 'order_price_edit_unlocked');
+        $priceFixUnlocked = is_array($unlocked) && in_array($order->id, $unlocked['order_ids'] ?? [], true);
+        $shipKey = fn ($l) => implode('|', [$l['product_id'] ?? '', $l['variant_id'] ?? '', (float) ($l['quantity'] ?? 0), $l['price_unit'] ?? '']);
+        $priceOnly = $priceFixUnlocked && $linesChanged
+            && $order->orderItems()->get()->map(fn ($i) => $shipKey($i->toArray()))->sort()->values()->all()
+                === collect($items)->map($shipKey)->sort()->values()->all();
+
+        // A dispatched current sale ships what its dispatch lists, so its lines can't change under it,
+        // except a price fix on an unlocked order. (A past sale's dispatch is rewritten to match instead.)
         $isPastSale = (bool) $order->is_historical;
-        if ($linesChanged && !$isPastSale) {
+        if ($linesChanged && !$isPastSale && !$priceOnly) {
             $dispatch = \App\Models\OrderDispatch::where('order_id', $order->id)
                 ->where('status', '!=', 'cancelled')
                 ->where('approval_status', '!=', 'rejected')
@@ -775,7 +786,7 @@ class OrderController extends Controller
                 'order_id' => $id,
                 'request' => $request->all(),
             ]);
-            return DB::transaction(function () use ($request, $order, $toHistorical, $invoice, $invoiceDateMoves, $newDate, $items, $linesChanged, $isPastSale) {
+            return DB::transaction(function () use ($request, $order, $toHistorical, $invoice, $invoiceDateMoves, $newDate, $items, $linesChanged, $isPastSale, $priceOnly, $shipKey) {
                 if ($toHistorical === true) {
                     // Put back any stock it took while flagged as a current sale, then mark it past.
                     // Booleans bind as integers here, which Postgres rejects for a boolean column.
@@ -818,7 +829,41 @@ class OrderController extends Controller
                 $approvalReset = false;
                 $invoiceNeedsSync = $invoice && $request->has('discount')
                     && round((float) $request->input('discount'), 2) !== round((float) $order->discount, 2);
-                if ($request->has('items')) {
+                if ($request->has('items') && $priceOnly) {
+                    if ($invoice) {
+                        $invoiceNeedsSync = true;
+                    } elseif ($order->isInvoiceApproved()) {
+                        $order->fill(['invoice_approved_by' => null, 'invoice_approved_at' => null, 'invoice_approval_comment' => null]);
+                        $approvalReset = true;
+                    }
+                    // Each incoming line reprices the existing line it matches (same product, variant,
+                    // quantity and unit), so the line keeps its id, batches and dispatch link.
+                    $existing = $order->orderItems()->get();
+                    foreach ($items as $item) {
+                        $index = $existing->search(fn ($i) => $shipKey($i->toArray()) === $shipKey($item));
+                        $line = $existing->pull($index);
+                        $line->update([
+                            'unit_price' => $item['unit_price'],
+                            'price_label' => $item['price_label'] ?? null,
+                            'total_price' => $item['quantity'] * $item['unit_price'],
+                            'tax_rate' => $item['tax_rate'],
+                            'tax_amount' => round($item['unit_price'] * $item['quantity'] * $item['tax_rate'] / 100, 2),
+                        ]);
+                    }
+                    $totalAmount = collect($items)->sum(fn ($i) => $i['quantity'] * $i['unit_price']);
+                    $discount = $request->input('discount', $order->discount ?? 0);
+                    $itemsTax = collect($items)->sum(fn ($i) => $i['unit_price'] * $i['quantity'] * $i['tax_rate'] / 100);
+                    $tax = round($totalAmount > 0 ? $itemsTax * max(0, $totalAmount - $discount) / $totalAmount : 0, 2);
+                    $finalAmount = $totalAmount - $discount + $tax;
+                    if ($finalAmount < 0) {
+                        return response()->json(['status' => 'failed', 'message' => 'Final amount cannot be negative.'], 400);
+                    }
+                    $order->total_amount = $totalAmount;
+                    $order->final_amount = $finalAmount;
+                    $order->discount = $discount;
+                    $order->tax = $tax;
+                    $order->save();
+                } elseif ($request->has('items')) {
                     $orderStock = app(\App\Services\OrderStockService::class);
                     $wasDeducted = (bool) $order->stock_deducted_at;
 
