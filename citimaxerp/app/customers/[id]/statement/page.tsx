@@ -177,6 +177,20 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
   const paymentDetails = statement.company?.payment_details
   const hasPaymentDetails = !!paymentDetails && Object.values(paymentDetails).some((v) => !!v)
   const closing = toNumber(statement.closing_balance)
+  // Held cheques by maturity: the balance left once each still-held (pending) cheque clears, so the
+  // customer can plan ahead. Cleared cheques are already in the balance; bounced/cancelled never reduce it.
+  const pdRows = [...pdCheques]
+    .sort((a, b) => (a.maturity_date || "").localeCompare(b.maturity_date || "") || (a.issue_date || "").localeCompare(b.issue_date || ""))
+    .reduce<{ rows: { c: (typeof pdCheques)[number]; after: number | null }[]; bal: number }>(
+      (acc, c) => {
+        if (c.status !== "pending") return { rows: [...acc.rows, { c, after: null }], bal: acc.bal }
+        const bal = acc.bal - toNumber(c.amount)
+        return { rows: [...acc.rows, { c, after: bal }], bal }
+      },
+      { rows: [], bal: closing },
+    )
+  const pdHeldTotal = pdCheques.filter((c) => c.status === "pending").reduce((s, c) => s + toNumber(c.amount), 0)
+  const pdNote = (status: string) => (status === "approved" ? "Already credited" : "Not counted")
   const statementDate = formatDate(statement.period.to)
   const fileBase = pendingOnly
     ? documentFileName([customerName, `Pending Bills ${statementDate.replace(/\//g, "-")}`])
@@ -263,10 +277,12 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
 
     if (pdCheques.length > 0) {
       rows.push(["POST-DATED CHEQUES HELD"])
-      rows.push(["Received", "Cheque No.", "Bank", "Maturity", "Status", "Amount (KES)"])
-      for (const c of pdCheques) {
-        rows.push([formatDate(c.issue_date), c.cheque_number, c.bank_name, formatDate(c.maturity_date), c.status, toNumber(c.amount).toFixed(2)])
-      }
+      rows.push(["S/No", "Received", "Cheque No.", "Bank", "Maturity", "Status", "Amount (KES)", "Balance After Maturity (KES)"])
+      rows.push(["", "", "", "", "", "", "Balance now", closing.toFixed(2)])
+      pdRows.rows.forEach(({ c, after }, i) => {
+        rows.push([i + 1, formatDate(c.issue_date), c.cheque_number, c.bank_name, formatDate(c.maturity_date), c.status, toNumber(c.amount).toFixed(2), after === null ? pdNote(c.status) : after.toFixed(2)])
+      })
+      if (pdHeldTotal > 0) rows.push(["", "", "", "", "", "Held cheques total", pdHeldTotal.toFixed(2), pdRows.bal.toFixed(2)])
       rows.push([])
     }
 
@@ -777,31 +793,52 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
           {pdCheques.length > 0 && (
             <section className="mb-8 border-t border-gray-200 pt-6 print:mb-3 print:pt-2">
               <h2 className="text-base print:text-[11px] font-bold mb-1 print:mb-0.5">Post-Dated Cheques Held</h2>
-              <p className="text-xs text-gray-500 mb-2">Credited to the account only once cleared.</p>
+              <p className="text-xs text-gray-500 mb-2">
+                Credited to the account only once cleared. Balance After Maturity is what will remain owing once each held cheque clears, in maturity order.
+              </p>
               <div className="overflow-x-auto">
                 <table className={TABLE}>
                   <thead>
                     <tr>
+                      <th className={`${TH} w-10`}>S/No</th>
                       <th className={`${TH} w-24`}>Received</th>
                       <th className={TH}>Cheque No.</th>
                       <th className={TH}>Bank</th>
                       <th className={`${TH} w-24`}>Maturity</th>
                       <th className={`${TH} w-24`}>Status</th>
                       <th className={`${TH} text-right w-28`}>Amount (KES)</th>
+                      <th className={`${TH} text-right w-36`}>Balance After Maturity (KES)</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {pdCheques.map((c) => (
+                    <tr className="text-gray-600">
+                      <td colSpan={7} className={`${TD} text-right italic`}>Balance now</td>
+                      <td className={`${TD} text-right font-semibold`}>{formatAmount(closing)}</td>
+                    </tr>
+                    {pdRows.rows.map(({ c, after }, i) => (
                       <tr key={c.id}>
+                        <td className={TD}>{i + 1}</td>
                         <td className={TD}>{formatDate(c.issue_date)}</td>
                         <td className={TD}>{c.cheque_number}</td>
                         <td className={TD}>{c.bank_name}</td>
                         <td className={TD}>{formatDate(c.maturity_date)}</td>
                         <td className={`${TD} capitalize`}>{c.status.replace(/_/g, " ")}</td>
                         <td className={`${TD} text-right`}>{formatAmount(c.amount)}</td>
+                        <td className={`${TD} text-right ${after === null ? "text-gray-400 italic" : "font-semibold"}`}>
+                          {after === null ? pdNote(c.status) : formatAmount(after)}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
+                  {pdHeldTotal > 0 && (
+                    <tfoot>
+                      <tr className="font-semibold">
+                        <td colSpan={6} className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">Held cheques total / balance once all clear</td>
+                        <td className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">{formatAmount(pdHeldTotal)}</td>
+                        <td className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">{formatAmount(pdRows.bal)}</td>
+                      </tr>
+                    </tfoot>
+                  )}
                 </table>
               </div>
             </section>

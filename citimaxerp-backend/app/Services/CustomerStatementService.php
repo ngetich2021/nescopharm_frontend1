@@ -83,7 +83,13 @@ class CustomerStatementService
 
         $pdCheques = Cheque::where('customer_id', $customerId)
             ->where('direction', 'received')
-            ->whereBetween('issue_date', [$from, $to])
+            // Received in the period, plus every cheque still held (pending) whenever it came in,
+            // so the statement can show the balance left as each held cheque matures.
+            ->where(function ($q) use ($from, $to) {
+                $q->whereBetween('issue_date', [$from, $to])
+                    ->orWhere(fn ($p) => $p->where('status', 'pending')->where('issue_date', '<=', $to));
+            })
+            ->orderBy('maturity_date')
             ->orderBy('issue_date')
             ->get(['id', 'cheque_number', 'bank_name', 'issue_date', 'maturity_date', 'amount', 'status']);
 
