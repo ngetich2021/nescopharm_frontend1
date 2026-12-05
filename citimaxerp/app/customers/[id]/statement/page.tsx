@@ -187,12 +187,13 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
     dueRows.filter((r) => (r.due_date || "").slice(0, 10) <= (date || "").slice(0, 10)).reduce((s, r) => s + toNumber(r.amount), 0) + dueUnallocated
   const pdRows = [...pdCheques]
     .sort((a, b) => (a.maturity_date || "").localeCompare(b.maturity_date || "") || (a.issue_date || "").localeCompare(b.issue_date || ""))
-    .reduce<{ rows: { c: (typeof pdCheques)[number]; due: number | null; after: number | null }[]; cleared: number }>(
+    .reduce<{ rows: { c: (typeof pdCheques)[number]; due: number | null; balance: number | null }[]; cleared: number }>(
       (acc, c) => {
-        if (c.status !== "pending") return { rows: [...acc.rows, { c, due: null, after: null }], cleared: acc.cleared }
+        if (c.status !== "pending") return { rows: [...acc.rows, { c, due: null, balance: null }], cleared: acc.cleared }
         const cleared = acc.cleared + toNumber(c.amount)
-        const due = dueBy(c.maturity_date)
-        return { rows: [...acc.rows, { c, due, after: due - cleared }], cleared }
+        // Due = fallen due by maturity less the held cheques cleared by then;
+        // Balance = Due + the bills not yet due (the whole account less those cheques).
+        return { rows: [...acc.rows, { c, due: dueBy(c.maturity_date) - cleared, balance: closing - cleared }], cleared }
       },
       { rows: [], cleared: 0 },
     )
@@ -286,17 +287,16 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
 
     if (pdCheques.length > 0) {
       rows.push(["POST-DATED CHEQUES HELD"])
-      rows.push(["S/No", "Received", "Cheque No.", "Bank", "Maturity", "Status", "Amount (KES)", "Due by Maturity (KES)", "Balance Due After (KES)"])
-      pdRows.rows.forEach(({ c, due, after }, i) => {
+      rows.push(["S/No", "Received", "Cheque No.", "Bank", "Maturity", "Status", "Amount (KES)", "Due After Cheque (KES)", "Balance After Cheque (KES)"])
+      pdRows.rows.forEach(({ c, due, balance }, i) => {
         rows.push([
           i + 1, formatDate(c.issue_date), c.cheque_number, c.bank_name, formatDate(c.maturity_date), c.status, toNumber(c.amount).toFixed(2),
-          due === null ? pdNote(c.status) : due.toFixed(2),
-          after === null ? "" : after < 0 ? `Nil (${(-after).toFixed(2)} ahead)` : after.toFixed(2),
+          due === null ? pdNote(c.status) : due < 0 ? `Nil (${(-due).toFixed(2)} ahead)` : due.toFixed(2),
+          balance === null ? "" : balance.toFixed(2),
         ])
       })
       if (pdHeldTotal > 0) {
         rows.push(["", "", "", "", "", "Held cheques total", pdHeldTotal.toFixed(2)])
-        rows.push(["", "", "", "", "", "Account balance once all clear (incl. bills not yet due)", "", "", (closing - pdHeldTotal).toFixed(2)])
       }
       rows.push([])
     }
@@ -809,7 +809,7 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
             <section className="mb-8 border-t border-gray-200 pt-6 print:mb-3 print:pt-2">
               <h2 className="text-base print:text-[11px] font-bold mb-1 print:mb-0.5">Post-Dated Cheques Held</h2>
               <p className="text-xs text-gray-500 mb-2">
-                Credited to the account only once cleared. Due by Maturity is what has fallen due by each cheque&apos;s maturity date (bills not yet due are left out); Balance Due After is what is still due once that cheque and the ones before it clear.
+                Credited to the account only once cleared. Due After Cheque is what has fallen due by each cheque&apos;s maturity date, less that cheque and the ones before it; Balance After Cheque is that plus the bills not yet due.
               </p>
               <div className="overflow-x-auto">
                 <table className={TABLE}>
@@ -822,12 +822,12 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
                       <th className={`${TH} w-24`}>Maturity</th>
                       <th className={`${TH} w-24`}>Status</th>
                       <th className={`${TH} text-right w-28`}>Amount (KES)</th>
-                      <th className={`${TH} text-right w-32`}>Due by Maturity (KES)</th>
-                      <th className={`${TH} text-right w-36`}>Balance Due After (KES)</th>
+                      <th className={`${TH} text-right w-32`}>Due After Cheque (KES)</th>
+                      <th className={`${TH} text-right w-36`}>Balance After Cheque (KES)</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {pdRows.rows.map(({ c, due, after }, i) => (
+                    {pdRows.rows.map(({ c, due, balance }, i) => (
                       <tr key={c.id}>
                         <td className={TD}>{i + 1}</td>
                         <td className={TD}>{formatDate(c.issue_date)}</td>
@@ -840,8 +840,8 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
                           <td colSpan={2} className={`${TD} text-right text-gray-400 italic`}>{pdNote(c.status)}</td>
                         ) : (
                           <>
-                            <td className={`${TD} text-right`}>{formatAmount(due)}</td>
-                            <td className={`${TD} text-right font-semibold`}>{dueText(after ?? 0)}</td>
+                            <td className={`${TD} text-right font-semibold`}>{dueText(due)}</td>
+                            <td className={`${TD} text-right font-semibold`}>{formatAmount(balance ?? 0)}</td>
                           </>
                         )}
                       </tr>
@@ -853,10 +853,6 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
                         <td colSpan={6} className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">Held cheques total</td>
                         <td className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">{formatAmount(pdHeldTotal)}</td>
                         <td colSpan={2} className="border-t-2 border-gray-800" />
-                      </tr>
-                      <tr className="text-gray-600">
-                        <td colSpan={8} className="px-2 py-1 print:px-1 text-right">Account balance once all clear (incl. bills not yet due)</td>
-                        <td className="px-2 py-1 print:px-1 text-right">{formatAmount(closing - pdHeldTotal)}</td>
                       </tr>
                     </tfoot>
                   )}
