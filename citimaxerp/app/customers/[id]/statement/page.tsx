@@ -200,6 +200,10 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
   // A negative balance due means the cheques cover more than has fallen due: the rest goes to later bills.
   const dueText = (v: number) => (v < -0.005 ? `Nil (${formatAmount(-v)} ahead)` : formatAmount(Math.max(0, v)))
   const pdHeldTotal = pdCheques.filter((c) => c.status === "pending").reduce((s, c) => s + toNumber(c.amount), 0)
+  // Totals line: Due and Balance once every held cheque has cleared (the last held cheque's figures).
+  const pdLast = [...pdRows.rows].reverse().find((r) => r.due !== null)
+  const pdFinalDue = pdLast?.due ?? 0
+  const pdFinalBalance = pdLast?.balance ?? closing
   const pdNote = (status: string) => (status === "approved" ? "Already credited" : "Not counted")
   const statementDate = formatDate(statement.period.to)
   const fileBase = pendingOnly
@@ -296,7 +300,7 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
         ])
       })
       if (pdHeldTotal > 0) {
-        rows.push(["", "", "", "", "", "Held cheques total", pdHeldTotal.toFixed(2)])
+        rows.push(["", "", "", "", "", "Held cheques total / once all clear", pdHeldTotal.toFixed(2), pdFinalDue < 0 ? `Nil (${(-pdFinalDue).toFixed(2)} ahead)` : pdFinalDue.toFixed(2), pdFinalBalance.toFixed(2)])
       }
       rows.push([])
     }
@@ -850,9 +854,16 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
                   {pdHeldTotal > 0 && (
                     <tfoot>
                       <tr className="font-semibold">
-                        <td colSpan={6} className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">Held cheques total</td>
+                        <td colSpan={6} className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">Held cheques total / once all clear</td>
                         <td className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">{formatAmount(pdHeldTotal)}</td>
-                        <td colSpan={2} className="border-t-2 border-gray-800" />
+                        <td className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">
+                          <span className="block text-[10px] font-normal text-gray-500 print:hidden">Due</span>
+                          {dueText(pdFinalDue)}
+                        </td>
+                        <td className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">
+                          <span className="block text-[10px] font-normal text-gray-500 print:hidden">Balance</span>
+                          {formatAmount(pdFinalBalance)}
+                        </td>
                       </tr>
                     </tfoot>
                   )}
