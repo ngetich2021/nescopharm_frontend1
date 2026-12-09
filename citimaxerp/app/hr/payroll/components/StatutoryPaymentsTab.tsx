@@ -307,14 +307,16 @@ function StatutoryPayDialog({
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
+      {/* Fits the screen: title and buttons stay put, the form scrolls between them. */}
+      <DialogContent className="sm:max-w-lg max-h-[90vh] flex flex-col overflow-hidden">
+        <DialogHeader className="shrink-0">
           <DialogTitle>Pay {line.label} - {month.period_label}</DialogTitle>
           <DialogDescription>
             To {line.authority}. Confirming posts Debit {line.label} Payable / Credit the account below
             {line.employer_share > 0 ? " (the employer share was already expensed when the payroll was approved)" : ""}.
           </DialogDescription>
         </DialogHeader>
+        <div className="min-h-0 flex-1 overflow-y-auto space-y-4 px-1 -mx-1">
         <div className="rounded-md border bg-muted/40 p-3 text-sm grid grid-cols-2 gap-y-1">
           <span className="text-muted-foreground">Employee share</span><span className="text-right font-mono">{formatKES(line.employee_share)}</span>
           <span className="text-muted-foreground">Employer share</span><span className="text-right font-mono">{formatKES(line.employer_share)}</span>
@@ -368,7 +370,8 @@ function StatutoryPayDialog({
             <Textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
           </div>
         </div>
-        <DialogFooter>
+        </div>
+        <DialogFooter className="shrink-0">
           <Button variant="outline" onClick={onClose} disabled={saving}>Cancel</Button>
           <Button onClick={submit} disabled={saving}>{saving ? "Saving..." : "Confirm payment"}</Button>
         </DialogFooter>
