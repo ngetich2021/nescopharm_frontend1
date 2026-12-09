@@ -56,6 +56,36 @@ class ProductVariant extends Model
         'display_name',
     ];
 
+    /**
+     * An item with sizes holds its stock in the sizes; its own figure is their sum. Without this a
+     * receipt set the parent to the sum and a sale then took the sizes down alone, so quotes showed
+     * stock that wasn't there (Vaginal Speculum Side-screw S/M/L: 480 against 0 in every size, 09/12/2026).
+     */
+    protected static function booted(): void
+    {
+        $resync = function (self $variant) {
+            if ($variant->wasRecentlyCreated || $variant->wasChanged('stock_quantity') || ! $variant->exists) {
+                self::syncParentStockFigure($variant->product_id);
+            }
+        };
+        // increment()/decrement() fire "updated" but not "saved".
+        static::created($resync);
+        static::updated($resync);
+        static::deleted($resync);
+    }
+
+    public static function syncParentStockFigure(?string $productId): void
+    {
+        if (! $productId) {
+            return;
+        }
+        Product::whereKey($productId)->where('has_variations', true)->update([
+            'stock_quantity' => \Illuminate\Support\Facades\DB::raw(
+                '(select coalesce(sum(v.stock_quantity), 0) from product_variants v where v.product_id = products.id)'
+            ),
+        ]);
+    }
+
     // Trailing size list in an item name, as the price lists write them: "Fr26,28,31", "2.0,2.5,3",
     // "#1,2,3", "18G/16G", "24%/28%", "S/M/L", "(M,L)", "Adult,Child,Infant". Mirrors lib/product-sizes.ts.
     private const SIZE_NUM = '[A-Za-z#]*\d+(?:\.\d+)?[A-Za-z%]*';
