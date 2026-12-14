@@ -53,7 +53,7 @@ class SupplierPaymentController extends Controller
             ], 403);
         }
 
-        $query = SupplierPayment::with(['supplier', 'purchaseOrder'])
+        $query = SupplierPayment::with(['supplier', 'purchaseOrder', 'paidFromAccount:id,account_code,account_name'])
             ->where('company_id', $user->company_id);
 
         if ($request->filled('supplier_id')) {
@@ -252,7 +252,7 @@ class SupplierPaymentController extends Controller
     public function show(Request $request, $id)
     {
         $user = $request->user();
-        $payment = SupplierPayment::with(['supplier', 'purchaseOrder'])->find($id);
+        $payment = SupplierPayment::with(['supplier', 'purchaseOrder', 'paidFromAccount:id,account_code,account_name'])->find($id);
 
         if (!$payment) {
             return response()->json(['message' => 'Payment not found'], 404);

@@ -68,6 +68,8 @@ export interface SupplierPayment {
     amount: string;
     payment_date: string;
     payment_method: string;
+    /** Ledger it was paid from when named (e.g. Prime Bank - USD Account, a loan); otherwise the method's account. */
+    paid_from_account?: { id: string; account_code: string; account_name: string } | null;
     transaction_reference?: string | null;
     notes?: string | null;
     status: string;

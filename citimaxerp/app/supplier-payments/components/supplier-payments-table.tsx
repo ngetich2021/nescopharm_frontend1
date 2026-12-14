@@ -453,7 +453,7 @@ export function SupplierPaymentsTable() {
                       })()}
                     </TableCell>
                     <TableCell>Ksh. {parseFloat(payment.amount || "0").toLocaleString()}</TableCell>
-                    <TableCell className="whitespace-nowrap">{paidFromLabel(payment.payment_method)}</TableCell>
+                    <TableCell className="whitespace-nowrap">{payment.paid_from_account?.account_name ?? paidFromLabel(payment.payment_method)}</TableCell>
                     <TableCell>{payment.payment_date ? displayDate(new Date(payment.payment_date)) : "N/A"}</TableCell>
                     <TableCell>
                       <Badge className={getStatusBadgeClass(payment.status)}>{payment.status || "N/A"}</Badge>

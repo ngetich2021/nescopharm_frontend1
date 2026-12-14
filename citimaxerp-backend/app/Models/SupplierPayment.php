@@ -23,6 +23,7 @@ class SupplierPayment extends Model
         'amount',
         'payment_date',
         'payment_method',
+        'paid_from_account_id', // ledger it was paid from (e.g. Prime Bank USD, a loan); empty = the payment method's account
         'transaction_reference',
         'status',
         'notes',
@@ -121,6 +122,12 @@ class SupplierPayment extends Model
     public function supplier()
     {
         return $this->belongsTo(Supplier::class);
+    }
+
+    /** The ledger it was paid from, when named (otherwise its payment method's account). */
+    public function paidFromAccount()
+    {
+        return $this->belongsTo(ChartOfAccount::class, 'paid_from_account_id');
     }
 
     public function purchaseOrder()

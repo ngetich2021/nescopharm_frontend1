@@ -410,6 +410,14 @@ class LedgerPostingService
                 $ref = $payment->payment_number ?: substr($payment->id, 0, 8);
                 $supplierName = Supplier::whereKey($payment->supplier_id)->value('name') ?? 'supplier';
                 $debitKey = $settings->purchase_recognition_trigger === 'payment_made' ? 'inventory' : 'accounts_payable';
+                // Paid from a named ledger (another bank account, or a loan when a lender paid the
+                // supplier for us); otherwise the account mapped to the payment method.
+                $paidFrom = $payment->paid_from_account_id
+                    ? ChartOfAccount::where('company_id', $payment->company_id)->whereKey($payment->paid_from_account_id)->first(['id', 'account_name'])
+                    : null;
+                $creditLine = $paidFrom
+                    ? ['account_id' => $paidFrom->id, 'credit' => $amount, 'description' => "Payment {$ref} ({$paidFrom->account_name})"]
+                    : ['method' => $payment->payment_method, 'credit' => $amount, 'description' => "Payment {$ref} ({$payment->payment_method})"];
                 $desired = [
                     'date' => $payment->payment_date ?? $payment->created_at,
                     'prefix' => 'PAY',
@@ -417,7 +425,7 @@ class LedgerPostingService
                     'description' => "Supplier payment {$ref} - {$supplierName}",
                     'lines' => [
                         ['key' => $debitKey, 'debit' => $amount, 'contact' => [$payment->supplier_id, Supplier::class], 'description' => "Paid {$supplierName} - {$ref}"],
-                        ['method' => $payment->payment_method, 'credit' => $amount, 'description' => "Payment {$ref} ({$payment->payment_method})"],
+                        $creditLine,
                     ],
                 ];
             }

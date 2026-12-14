@@ -116,7 +116,7 @@ export default function SupplierPaymentDetailsSheet({
                 <CreditCard className="h-5 w-5 text-muted-foreground" />
                 <div>
                   <p className="text-sm text-muted-foreground">Paid From</p>
-                  <p className="font-medium">{paidFromLabel(payment.payment_method)}</p>
+                  <p className="font-medium">{payment.paid_from_account?.account_name ?? paidFromLabel(payment.payment_method)}</p>
                 </div>
               </div>
 
