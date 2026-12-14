@@ -18,10 +18,12 @@ class PurchaseOrderReceivingService
      * Check a receipt's PO link and attach each receipt line to its PO line. Only what is on the
      * order can be received, and no PO line beyond its outstanding quantity; anything extra needs
      * a fresh purchase order. $receiptId (when editing) is left out of "already received".
+     * $correcting (editing a receipt): a correction may come to more than was ordered (144 boxes that were
+     * really 14,400 pieces); the order line then follows the receipt (ProductReceiptEditService::followOnPurchaseOrder).
      *
      * @return array{0: PurchaseOrder|null, 1: array, 2: string|null} [order, items, error]
      */
-    public function linkReceiptItems(?string $purchaseOrderId, string $companyId, array $items, ?string $receiptId = null, bool $requireOrder = true): array
+    public function linkReceiptItems(?string $purchaseOrderId, string $companyId, array $items, ?string $receiptId = null, bool $requireOrder = true, bool $correcting = false): array
     {
         if (!$purchaseOrderId) {
             if ($requireOrder) {
@@ -72,7 +74,7 @@ class PurchaseOrderReceivingService
         foreach ($receivingNow as $lineId => $qty) {
             $poItem = $poItems[$lineId];
             $outstanding = max(0, $poItem->quantity - (int) ($receivedElsewhere[$lineId] ?? 0));
-            if ($qty > $outstanding) {
+            if ($qty > $outstanding && !$correcting) {
                 $name = $poItem->variant_id
                     ? \App\Models\ProductVariant::sizedName($poItem->product?->name, $poItem->variant?->name)
                     : ($poItem->product?->name ?? 'An item');
@@ -89,7 +91,8 @@ class PurchaseOrderReceivingService
         if (!$order) {
             return;
         }
-        $order->loadMissing('items');
+        // Fresh lines: a receipt edit may just have changed their ordered quantity or price.
+        $order->load('items');
 
         $received = ProductReceiptItem::whereIn('purchase_order_item_id', $order->items->pluck('id'))
             ->selectRaw('purchase_order_item_id, SUM(quantity) as qty')

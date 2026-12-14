@@ -312,6 +312,27 @@ export interface ProductReceiptApiResponse {
   contractor_name?: string | null;
   recipient_name: string;
   pricing_warnings?: string[];
+  // After an edit: what changed, in words.
+  changes?: string[];
+  // Per receipt line id: its batch and how much has already gone out (the least the line can be edited down to).
+  line_batches?: Record<string, ReceiptLineBatch | null>;
+  // Every edit made to the receipt, newest first.
+  edit_history?: ReceiptEdit[];
+}
+
+export interface ReceiptLineBatch {
+  batch_number: string;
+  received: number;
+  in_stock: number;
+  gone_out: number;
+  unit_cost: number;
+}
+
+export interface ReceiptEdit {
+  id: string;
+  at: string;
+  by: string;
+  changes: string[];
 }
 
 // New interface for API product receipt summary response
@@ -498,6 +519,9 @@ export async function updateProductReceiptFull(id: string, payload: {
   // The purchase order this delivery is against; its lines' received quantities follow this receipt.
   purchase_order_id?: string | null;
   items: Array<{
+    // The existing line's id: the line (and its batch, stock and sale costs) is corrected in place.
+    // Leave out for a new line.
+    id?: string;
     product_id: string;
     variant_id?: string | null;
     purchase_order_item_id?: string | null;
@@ -506,7 +530,7 @@ export async function updateProductReceiptFull(id: string, payload: {
     expiry_date?: string | null;
     notes?: string | null;
     // Batch tracking fields
-    batch_number?: string;
+    batch_number?: string | null;
     lot_number?: string;
     serial_number?: string;
     manufacture_date?: string;
@@ -519,55 +543,35 @@ export async function updateProductReceiptFull(id: string, payload: {
     custom_attributes?: Record<string, any>;
   }>;
   document?: File | null;
+  // Import costs (ppb_permit, idf, import_duty, ...) go through as they are.
+  [importCost: string]: any;
 }): Promise<ProductReceiptApiResponse> {
-  try {
-    // If there's a document, we need to use FormData
-    let requestData: any;
-    if (payload.document) {
-      const formData = new FormData();
-      
-      // Add non-file fields
-      if (payload.supplier_id) formData.append('supplier_id', payload.supplier_id);
-      if (payload.contractor_id) formData.append('contractor_id', payload.contractor_id);
-      formData.append('document_type', payload.document_type);
-      formData.append('reference_number', payload.reference_number);
-      formData.append('store_id', payload.store_id);
-      if (payload.shipping_cost !== undefined) formData.append('shipping_cost', String(payload.shipping_cost));
-      if (payload.logistics_cost !== undefined) formData.append('logistics_cost', String(payload.logistics_cost));
-      if (payload.purchase_order_id) formData.append('purchase_order_id', payload.purchase_order_id);
+  // Every field is sent (import costs included); the purchase order only when there is one.
+  const { document, purchase_order_id, ...fields } = payload;
+  if (purchase_order_id) (fields as any).purchase_order_id = purchase_order_id;
 
-      // Add items array
-      formData.append('items', JSON.stringify(payload.items));
-
-      // Add document file
-      formData.append('document', payload.document);
-
-      requestData = formData;
-    } else {
-      // Regular JSON payload
-      requestData = {
-        supplier_id: payload.supplier_id,
-        contractor_id: payload.contractor_id,
-        document_type: payload.document_type,
-        reference_number: payload.reference_number,
-        store_id: payload.store_id,
-        shipping_cost: payload.shipping_cost,
-        logistics_cost: payload.logistics_cost,
-        ...(payload.purchase_order_id ? { purchase_order_id: payload.purchase_order_id } : {}),
-        items: payload.items
-      };
+  let requestData: any;
+  let method = "PUT";
+  if (document) {
+    // PHP does not read a file sent with PUT: post it with _method=PUT (Laravel treats it as the update).
+    const formData = new FormData();
+    for (const [key, value] of Object.entries(fields)) {
+      if (value === undefined || value === null) continue;
+      formData.append(key, key === "items" ? JSON.stringify(value) : String(value));
     }
-
-    const response = await apiCall<ProductReceiptApiResponse>(`/whs/product-receipts/${id}`, "PUT", requestData, true);
-    
-    if (response.status === "success") {
-      return response;
-    } else {
-      throw new Error(response.message || "Failed to update product receipt");
-    }
-  } catch (error: any) {
-    throw new Error(`Failed to update product receipt: ${error.message || "Unknown error"}`);
+    formData.append("document", document);
+    formData.append("_method", "PUT");
+    requestData = formData;
+    method = "POST";
+  } else {
+    requestData = fields;
   }
+
+  const response = await apiCall<ProductReceiptApiResponse>(`/whs/product-receipts/${id}`, method, requestData, true);
+  if (response.status !== "success") {
+    throw new Error(response.message || "The receipt could not be saved.");
+  }
+  return response;
 }
 
 /**

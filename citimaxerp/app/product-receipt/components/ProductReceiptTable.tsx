@@ -7,6 +7,7 @@ import { ReceiptDebitNoteDialog } from "./ReceiptDebitNoteDialog";
 import { getProductReceipt, productReceiptExport, shortReceiptNumber } from "@/lib/productreceipt";
 import { exportTable, type ExportFormat } from "@/lib/table-export";
 import { useAuth } from "@/lib/auth-context";
+import { usePermissions } from "@/hooks/use-permissions";
 import { ExportMenu, ExportSubMenu, useTableExport } from "@/components/export-menu";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Button } from "@/components/ui/button";
@@ -386,9 +387,11 @@ function ActionsDropdown({
   onDebitNote: () => void;
   onDelete: () => void;
 }) {
-  // Define action availability based on receipt status/conditions
-  const canEdit = true; // Can be modified based on receipt status
-  const canDelete = true; // Can be modified based on receipt status
+  // Edit / Delete only for those allowed: the forms are hidden from everyone else, so the menu
+  // item used to do nothing at all when clicked.
+  const { hasPermission, isAdmin } = usePermissions();
+  const canEdit = isAdmin() || hasPermission("can_update_product_receipts");
+  const canDelete = isAdmin() || hasPermission("can_delete_product_receipts");
 
   return (
     <DropdownMenu>

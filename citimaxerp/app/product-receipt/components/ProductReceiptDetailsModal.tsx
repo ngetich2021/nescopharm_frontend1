@@ -1,5 +1,7 @@
 "use client";
-import { displayDate } from "@/lib/date-format"
+import { displayDate, displayDateTime } from "@/lib/date-format"
+import { usePermissions } from "@/hooks/use-permissions"
+import { History } from "lucide-react"
 import { useState } from "react";
 import * as React from "react";
 import {
@@ -42,6 +44,8 @@ export function ProductReceiptDetailsModal({
   const [error, setError] = useState<string | null>(null);
   const [documentViewerOpen, setDocumentViewerOpen] = useState(false);
   const { userProfile } = useAuth();
+  const { hasPermission, isAdmin } = usePermissions();
+  const canEdit = isAdmin() || hasPermission("can_update_product_receipts");
 
   React.useEffect(() => {
     if (open && receiptId) {
@@ -294,6 +298,15 @@ export function ProductReceiptDetailsModal({
                               <span className="text-gray-600">Unit Price:</span>
                               <span className="ml-2 font-medium">{formatCurrency(parseFloat(item.unit_price))}</span>
                             </div>
+                            {data?.line_batches?.[item.id] && (
+                              <div className="col-span-2">
+                                <span className="text-gray-600">Batch:</span>
+                                <span className="ml-2 font-medium">
+                                  {data.line_batches[item.id]!.batch_number} - {data.line_batches[item.id]!.in_stock.toLocaleString()} in stock,{" "}
+                                  {data.line_batches[item.id]!.gone_out.toLocaleString()} sold/dispatched
+                                </span>
+                              </div>
+                            )}
                             {item.expiry_date && (
                               <div className="col-span-2">
                                 <span className="text-gray-600">Expiry Date:</span>
@@ -362,6 +375,46 @@ export function ProductReceiptDetailsModal({
                         </>
                       );
                     })()}
+                  </CardContent>
+                </Card>
+
+                {/* Edit history: every change made to the receipt after it was saved */}
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="flex items-center gap-2">
+                      <History className="h-5 w-5 text-amber-600" />
+                      Edit History ({data?.edit_history?.length || 0})
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    {data?.edit_history && data.edit_history.length > 0 ? (
+                      <table className="w-full text-sm">
+                        <thead>
+                          <tr className="border-b text-left text-gray-600">
+                            <th className="py-2 pr-3 w-12">S/No</th>
+                            <th className="py-2 pr-3 whitespace-nowrap">Date</th>
+                            <th className="py-2 pr-3">Edited By</th>
+                            <th className="py-2">What Changed</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {data.edit_history.map((h, i) => (
+                            <tr key={h.id} className="border-b last:border-0 align-top">
+                              <td className="py-2 pr-3 tabular-nums">{i + 1}</td>
+                              <td className="py-2 pr-3 whitespace-nowrap">{displayDateTime(h.at)}</td>
+                              <td className="py-2 pr-3 whitespace-nowrap">{h.by}</td>
+                              <td className="py-2">
+                                <ul className="list-disc pl-4 space-y-0.5">
+                                  {h.changes.map((c, j) => <li key={j}>{c}</li>)}
+                                </ul>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    ) : (
+                      <p className="text-sm text-muted-foreground">Not edited since it was received.</p>
+                    )}
                   </CardContent>
                 </Card>
 
@@ -436,7 +489,7 @@ export function ProductReceiptDetailsModal({
                     Debit Note
                   </Button>
                 )}
-                {onEdit && (
+                {onEdit && canEdit && (
                   <Button
                     onClick={handleEdit}
                     className="bg-[#E30040] hover:bg-[#E30040]/90 text-white"

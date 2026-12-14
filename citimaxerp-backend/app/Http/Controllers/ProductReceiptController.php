@@ -180,6 +180,33 @@ class ProductReceiptController extends Controller
         $contractorName = $receipt->contractor ? ($receipt->contractor->name ?? ($receipt->contractor->first_name . ' ' . $receipt->contractor->last_name)) : null;
         $recipientName = $receipt->recipient ? ($receipt->recipient->name ?? ($receipt->recipient->first_name . ' ' . $receipt->recipient->last_name)) : null;
 
+        // Per line: its batch and how much of it has already gone out (the least the line can be edited down to).
+        $lineBatches = [];
+        foreach ($receipt->productReceiptItems as $line) {
+            $batch = $this->editService()->batchOf($receipt, $line);
+            $lineBatches[$line->id] = $batch ? [
+                'batch_number' => $batch->batch_number,
+                'received' => (int) $batch->quantity_received,
+                'in_stock' => (int) $batch->quantity_available,
+                'gone_out' => max(0, (int) $batch->quantity_received - (int) $batch->quantity_available),
+                'unit_cost' => round((float) $batch->unit_cost, 2),
+            ] : null;
+        }
+
+        // Every edit made to this receipt, newest first: who, when, what changed.
+        $history = \App\Models\ActivityLog::where('action', 'product_receipt_edited')
+            ->whereRaw("properties::jsonb->>'receipt_id' = ?", [$receipt->id])
+            ->orderByDesc('created_at')->limit(100)->get(['id', 'user_id', 'created_at', 'properties'])
+            ->map(function ($log) {
+                $u = \App\Models\User::find($log->user_id, ['first_name', 'last_name']);
+                return [
+                    'id' => $log->id,
+                    'at' => $log->created_at,
+                    'by' => $u ? trim($u->first_name . ' ' . $u->last_name) : 'Unknown',
+                    'changes' => $log->properties['changes'] ?? [],
+                ];
+            });
+
         return response()->json([
             'status' => 'success',
             'message' => 'Product receipt retrieved successfully.',
@@ -187,6 +214,8 @@ class ProductReceiptController extends Controller
             'supplier_name' => $supplierName,
             'contractor_name' => $contractorName,
             'recipient_name' => $recipientName,
+            'line_batches' => $lineBatches,
+            'edit_history' => $history,
         ], 200);
     }
 
@@ -372,6 +401,7 @@ class ProductReceiptController extends Controller
                 'excise_duty' => 'nullable|numeric|min:0',
                 'fob_price' => 'nullable|numeric|min:0',
                 'items' => 'sometimes|array|min:1',
+                'items.*.id' => 'nullable|string',
                 'items.*.product_id' => 'nullable|uuid',
                 'items.*.sku' => 'nullable|string',
                 'items.*.barcode' => 'nullable|string',
@@ -403,9 +433,10 @@ class ProductReceiptController extends Controller
             $linkedOrder = null;
             if (isset($data['items'])) {
                 $orderId = array_key_exists('purchase_order_id', $data) ? ($data['purchase_order_id'] ?: null) : $receipt->purchase_order_id;
-                // Older receipts recorded before receiving was tied to purchase orders stay editable.
+                // Older receipts recorded before receiving was tied to purchase orders stay editable. A correction
+                // may bring in more than was ordered (144 boxes really 14,400 pieces): the order line follows it.
                 [$linkedOrder, $data['items'], $linkError] = $this->receivingService()->linkReceiptItems(
-                    $orderId, $companyId, $data['items'], $receipt->id, (bool) $previousOrderId
+                    $orderId, $companyId, $data['items'], $receipt->id, (bool) $previousOrderId, true
                 );
                 if ($linkError) {
                     DB::rollBack();
@@ -420,6 +451,8 @@ class ProductReceiptController extends Controller
                 'sgs_listing_approval', 'vat_on_clearing', 'vat_on_product',
                 'import_duty', 'excise_duty', 'fob_price',
             ];
+            $headerBefore = $this->headerSnapshot($receipt, $updateImportCostFields);
+            $storeBefore = $receipt->store_id;
 
             $receipt->update(array_merge([
                 'supplier_id' => $data['supplier_id'] ?? $receipt->supplier_id,
@@ -434,216 +467,40 @@ class ProductReceiptController extends Controller
             ], array_combine($updateImportCostFields, array_map(fn($f) => $data[$f] ?? $receipt->$f, $updateImportCostFields))));
 
             $pricingWarnings = [];
+            $changes = $this->headerChanges($headerBefore, $this->headerSnapshot($receipt->fresh(), $updateImportCostFields));
 
-            // Handle items update if provided
+            // The receipt's batches sit in the store it was received into.
+            if ($receipt->store_id !== $storeBefore) {
+                \App\Models\InventoryBatch::where('product_receipt_id', $receipt->id)->update(['store_id' => $receipt->store_id]);
+            }
+
+            // Lines are edited in place: batches, stock, sale costs, cost price, eTIMS and the books follow
+            // (ProductReceiptEditService). They are never deleted and received again.
             if (isset($data['items'])) {
-                // Rollback inventory for old items
-                foreach ($receipt->productReceiptItems as $oldItem) {
-                    if ($oldItem->variant_id) {
-                        $variant = \App\Models\ProductVariant::find($oldItem->variant_id);
-                        if ($variant) {
-                            $variant->decrement('stock_quantity', $oldItem->quantity);
-                        }
-                    } elseif ($oldItem->product_id) {
-                        $product = \App\Models\Product::find($oldItem->product_id);
-                        if ($product) {
-                            $product->decrement('stock_quantity', $oldItem->quantity);
-                        }
-                    }
+                $receivedBy = $data['received_by'] ?? $receipt->received_by;
+                $receiveNew = fn (array $item) => $this->receiveNewLine($receipt, $item, $companyId, $data['supplier_id'] ?? $receipt->supplier_id, $receivedBy);
+                try {
+                    $changes = array_merge($changes, $this->editService()->applyItems($receipt, $data['items'], $receiveNew, $user->id));
+                } catch (\InvalidArgumentException $e) {
+                    DB::rollBack();
+                    return response()->json(['status' => 'failed', 'message' => $e->getMessage()], 422);
                 }
-                // Delete old items
-                $receipt->productReceiptItems()->delete();
-                \App\Models\InventoryMovement::where('reference_type', 'product_receipt')
-                    ->where('reference_id', $receipt->id)
-                    ->delete();
+                $this->editService()->followOnPurchaseOrder($receipt);
+            }
 
-                $landedCostLines = [];
-                $movementRows = [];
-
-                // Add new items and update inventory
-                foreach ($data['items'] as $item) {
-                    // Find or create product if not exists
-                    $product = null;
-                    if (!empty($item['product_id'])) {
-                        $product = \App\Models\Product::find($item['product_id']);
-                    } else if (!empty($item['sku']) || !empty($item['barcode'])) {
-                        $product = \App\Models\Product::where('sku', $item['sku'] ?? null)
-                            ->orWhere('barcode', $item['barcode'] ?? null)
-                            ->first();
-                        if (!$product) {
-                            $product = \App\Models\Product::create([
-                                'id' => (string) Str::uuid(),
-                                'sku' => $item['sku'] ?? null,
-                                'barcode' => $item['barcode'] ?? null,
-                                'name' => $item['name'] ?? 'Unnamed Product',
-                                'company_id' => $companyId,
-                                'store_id' => $data['store_id'] ?? $receipt->store_id,
-                                'product_number' => $this->generateProductNumber($companyId),
-                                'is_active' => true,
-                            ]);
-                        }
-                    }
-                    // Create item
-                    $productReceiptItem = \App\Models\ProductReceiptItem::create([
-                        'id' => (string) Str::uuid(),
-                        'company_id' => $companyId,
-                        'product_receipt_id' => $receipt->id,
-                        'product_id' => $product ? $product->id : null,
-                        'variant_id' => $item['variant_id'] ?? null,
-                        'quantity' => $item['quantity'],
-                        'unit_price' => $item['unit_price'] ?? null,
-                        'expiry_date' => $item['expiry_date'] ?? null,
-                        'notes' => $item['notes'] ?? null,
-                        'batch_number' => $item['batch_number'] ?? null,
-                        'lot_number' => $item['lot_number'] ?? null,
-                        'manufacture_date' => $item['manufacture_date'] ?? null,
-                        'supplier' => $item['supplier'] ?? null,
-                        'supplier_id' => $item['supplier_id'] ?? $data['supplier_id'] ?? null,
-                        'purchase_order_item_id' => $item['purchase_order_item_id'] ?? null,
-                    ]);
-
-                    // Create inventory batch if batch tracking is needed
-                    $inventoryBatch = null;
-                    if ($product && (!empty($item['batch_number']) || !empty($item['lot_number']))) {
-                        $batchNumber = $item['batch_number'] ?? \App\Models\InventoryBatch::generateBatchNumber($companyId, $product->id);
-
-                        $inventoryBatch = \App\Models\InventoryBatch::create([
-                            'id' => (string) Str::uuid(),
-                            'company_id' => $companyId,
-                            'store_id' => $data['store_id'] ?? $receipt->store_id,
-                            'product_id' => $product->id,
-                            'variant_id' => $item['variant_id'] ?? null,
-                            'batch_number' => $batchNumber,
-                            'lot_number' => $item['lot_number'] ?? null,
-                            'quantity_received' => $item['quantity'],
-                            'quantity_available' => $item['quantity'],
-                            'quantity_allocated' => 0,
-                            'quantity_sold' => 0,
-                            'quantity_damaged' => 0,
-                            'quantity_expired' => 0,
-                            'manufacture_date' => $item['manufacture_date'] ?? null,
-                            'expiry_date' => $item['expiry_date'] ?? null,
-                            'received_date' => now(),
-                            'unit_cost' => $item['unit_cost'] ?? $item['unit_price'] ?? null,
-                            'selling_price' => $item['unit_price'] ?? null,
-                            'status' => 'active',
-                            'supplier' => $item['supplier'] ?? null,
-                            'supplier_id' => $item['supplier_id'] ?? $data['supplier_id'] ?? null,
-                            'product_receipt_id' => $receipt->id,
-                            'notes' => $item['notes'] ?? null,
-                        ]);
-                    }
-
-                    // Create individual serial numbers if provided or if product requires serial tracking
-                    if ($product && (isset($item['serial_numbers']) || (isset($item['track_serials']) && $item['track_serials']))) {
-                        $serialNumbers = $item['serial_numbers'] ?? [];
-                        $trackSerials = $item['track_serials'] ?? false;
-
-                        // Handle products that come with existing serial numbers
-                        if (!empty($serialNumbers)) {
-                            // Validate that serial count matches quantity
-                            if (count($serialNumbers) != $item['quantity']) {
-                                DB::rollBack();
-                                return response()->json([
-                                    'status' => 'failed',
-                                    'message' => "Product '{$product->name}': Serial numbers count (" . count($serialNumbers) . ") must match quantity ({$item['quantity']})",
-                                ], 422);
-                            }
-
-                            // Check for duplicate serial numbers in this batch
-                            $duplicates = array_diff_assoc($serialNumbers, array_unique($serialNumbers));
-                            if (!empty($duplicates)) {
-                                DB::rollBack();
-                                return response()->json([
-                                    'status' => 'failed',
-                                    'message' => "Product '{$product->name}': Duplicate serial numbers found: " . implode(', ', $duplicates),
-                                ], 422);
-                            }
-
-                            // Check if any serial numbers already exist in the database
-                            $existingSerials = \App\Models\InventorySerial::where('company_id', $companyId)
-                                ->whereIn('serial_number', $serialNumbers)
-                                ->pluck('serial_number')
-                                ->toArray();
-
-                            if (!empty($existingSerials)) {
-                                DB::rollBack();
-                                return response()->json([
-                                    'status' => 'failed',
-                                    'message' => "Product '{$product->name}': Serial numbers already exist: " . implode(', ', $existingSerials),
-                                ], 422);
-                            }
-                        }
-                        // Auto-generate serial numbers if track_serials is true but no serial numbers provided
-                        else if ($trackSerials && empty($serialNumbers)) {
-                            $prefix = $item['serial_prefix'] ?? strtoupper(substr($product->name ?? 'PROD', 0, 3));
-                            for ($i = 1; $i <= $item['quantity']; $i++) {
-                                $serialNumbers[] = $prefix . '-' . now()->format('ymd') . '-' . str_pad($i, 4, '0', STR_PAD_LEFT);
-                            }
-                        }
-
-                        // Create serial number records
-                        foreach ($serialNumbers as $serialNumber) {
-                            \App\Models\InventorySerial::create([
-                                'id' => (string) Str::uuid(),
-                                'company_id' => $companyId,
-                                'store_id' => $data['store_id'] ?? $receipt->store_id,
-                                'product_id' => $product->id,
-                                'variant_id' => $item['variant_id'] ?? null,
-                                'batch_id' => $inventoryBatch ? $inventoryBatch->id : null,
-                                'serial_number' => trim($serialNumber),
-                                'barcode' => $item['barcode'] ?? null,
-                                'status' => 'active',
-                                'unit_cost' => $item['unit_cost'] ?? $item['unit_price'] ?? null,
-                                'unit_price' => $item['unit_price'] ?? null,
-                                'received_date' => now(),
-                                'warranty_expiry_date' => isset($item['warranty_months']) && $item['warranty_months']
-                                    ? now()->addMonths($item['warranty_months'])
-                                    : null,
-                                'purchase_reference' => $receipt->product_receipt_number,
-                                'notes' => $item['notes'] ?? null,
-                                'created_by' => $data['received_by'] ?? $receipt->received_by,
-                            ]);
-                        }
-                    }
-                    // Update inventory (increase stock)
-                    $receivedBy = $data['received_by'] ?? $receipt->received_by;
-                    if (!empty($item['variant_id'])) {
-                        $variant = \App\Models\ProductVariant::find($item['variant_id']);
-                        if ($variant) {
-                            $before = (int) $variant->stock_quantity;
-                            $variant->increment('stock_quantity', $item['quantity']);
-                            if ($product) {
-                                $movementRows[] = $this->receiptMovementRow($receipt, $item, $product->id, $before, $receivedBy);
-                            }
-                        }
-                    } else if ($product) {
-                        $before = (int) $product->stock_quantity;
-                        $product->increment('stock_quantity', $item['quantity']);
-                        $movementRows[] = $this->receiptMovementRow($receipt, $item, $product->id, $before, $receivedBy);
-                    }
-
-                    if ($product) {
-                        $unitValue = $item['unit_cost'] ?? $item['unit_price'] ?? null;
-                        $landedCostLines[] = [
-                            'product' => $product,
-                            'quantity' => (int) $item['quantity'],
-                            'unit_value' => $unitValue !== null ? (float) $unitValue : 0,
-                            'unit_cost' => $unitValue !== null ? (float) $unitValue : null,
-                        ];
-                    }
-                }
-
-                if ($movementRows) {
-                    \App\Models\InventoryMovement::insert($movementRows);
-                }
-
-                $updateTotalImportCost = array_sum(array_map(fn($f) => (float) ($data[$f] ?? $receipt->$f ?? 0), $updateImportCostFields));
+            // Shipping / import costs spread over the items received (their landed-cost share).
+            $costFields = array_merge(['shipping_cost', 'logistics_cost'], $updateImportCostFields);
+            $costsChanged = collect($costFields)->contains(fn ($f) => round((float) ($headerBefore[$f] ?? 0), 2) !== round((float) $receipt->$f, 2));
+            if ($costsChanged || isset($data['items'])) {
+                $lines = \App\Models\ProductReceiptItem::with('product')->where('product_receipt_id', $receipt->id)->get()
+                    ->filter(fn ($l) => $l->product)
+                    ->map(fn ($l) => ['product' => $l->product, 'quantity' => (int) $l->quantity, 'unit_value' => (float) $l->unit_price, 'unit_cost' => null])
+                    ->values()->all();
                 $pricingWarnings = $this->landedCostService->apply(
-                    $landedCostLines,
-                    (float) ($data['shipping_cost'] ?? $receipt->shipping_cost ?? 0),
-                    (float) ($data['logistics_cost'] ?? $receipt->logistics_cost ?? 0),
-                    $updateTotalImportCost
+                    $lines,
+                    (float) $receipt->shipping_cost,
+                    (float) $receipt->logistics_cost,
+                    array_sum(array_map(fn ($f) => (float) $receipt->$f, $updateImportCostFields))
                 );
             }
 
@@ -651,18 +508,186 @@ class ProductReceiptController extends Controller
             if ($previousOrderId && $previousOrderId !== $receipt->purchase_order_id) {
                 $this->receivingService()->sync(\App\Models\PurchaseOrder::find($previousOrderId));
             }
+            // The supplier invoice and goods-received journal follow the saved lines (LedgerSyncObserver);
+            // a header-only edit (supplier invoice no., supplier) re-posts them too.
+            $receipt->touch();
 
             DB::commit();
-            return response()->json([
-                'status' => 'success',
-                'message' => 'Product receipt updated successfully.',
-                'pricing_warnings' => $pricingWarnings,
-                'receipt' => $receipt->fresh('productReceiptItems')
-            ]);
         } catch (\Exception $e) {
             DB::rollBack();
-            return response()->json(['status' => 'failed', 'message' => $e->getMessage()], 500);
+            return response()->json(['status' => 'failed', 'message' => 'The receipt could not be saved: ' . $e->getMessage()], 500);
         }
+
+        $this->recordEdit($request, $receipt->fresh(), $changes);
+
+        return response()->json([
+            'status' => 'success',
+            'message' => $changes
+                ? 'Receipt ' . $this->shortNumber($receipt) . ' updated: ' . implode(' ', $changes)
+                : 'Receipt ' . $this->shortNumber($receipt) . ' saved; nothing had changed.',
+            'changes' => $changes,
+            'pricing_warnings' => $pricingWarnings,
+            'receipt' => $receipt->fresh('productReceiptItems'),
+        ]);
+    }
+
+    protected function editService(): \App\Services\ProductReceiptEditService
+    {
+        return app(\App\Services\ProductReceiptEditService::class);
+    }
+
+    protected function shortNumber(ProductReceipt $receipt): string
+    {
+        return (new ProductReceipt())->getProductReceiptNumberAttribute($receipt->getRawOriginal('product_receipt_number') ?? $receipt->product_receipt_number);
+    }
+
+    /** The receipt's own fields, to say what an edit changed. */
+    protected function headerSnapshot(ProductReceipt $receipt, array $costFields): array
+    {
+        $snap = [
+            'supplier_id' => $receipt->supplier_id,
+            'reference_number' => $receipt->reference_number,
+            'document_type' => $receipt->document_type,
+            'store_id' => $receipt->store_id,
+            'purchase_order_id' => $receipt->purchase_order_id,
+            'document_url' => $receipt->document_url,
+            'shipping_cost' => (float) $receipt->shipping_cost,
+            'logistics_cost' => (float) $receipt->logistics_cost,
+        ];
+        foreach ($costFields as $f) {
+            $snap[$f] = (float) $receipt->$f;
+        }
+
+        return $snap;
+    }
+
+    protected function headerChanges(array $before, array $after): array
+    {
+        $labels = [
+            'reference_number' => 'Supplier invoice / ref no.', 'document_type' => 'Document type',
+            'shipping_cost' => 'Shipping cost', 'logistics_cost' => 'Logistics cost', 'ppb_permit' => 'PPB permit', 'idf' => 'IDF',
+            'railway_levy' => 'Railway levy', 'transport_cost' => 'Transport cost', 'clearing_agency_fee' => 'Clearing agency fee',
+            'other_clearing_cost' => 'Other clearing cost', 'certificate_of_conformity' => 'Certificate of conformity',
+            'sgs_listing_approval' => 'SGS listing & approval', 'vat_on_clearing' => 'VAT on clearing', 'vat_on_product' => 'VAT on product',
+            'import_duty' => 'Import duty', 'excise_duty' => 'Excise duty', 'fob_price' => 'FOB price',
+        ];
+        $out = [];
+        foreach ($after as $field => $value) {
+            $old = $before[$field] ?? null;
+            if (is_float($value) ? round((float) $old, 2) === round($value, 2) : (string) $old === (string) $value) {
+                continue;
+            }
+            $out[] = match ($field) {
+                'supplier_id' => 'Supplier: ' . (Supplier::whereKey($old)->value('name') ?? 'none') . ' to ' . (Supplier::whereKey($value)->value('name') ?? 'none') . '.',
+                'store_id' => 'Store: ' . (\App\Models\Store::whereKey($old)->value('name') ?? 'none') . ' to ' . (\App\Models\Store::whereKey($value)->value('name') ?? 'none') . '.',
+                'purchase_order_id' => 'Purchase order: ' . (\App\Models\PurchaseOrder::whereKey($old)->value('order_number') ?? 'none') . ' to ' . (\App\Models\PurchaseOrder::whereKey($value)->value('order_number') ?? 'none') . '.',
+                'document_url' => 'Document replaced.',
+                default => ($labels[$field] ?? $field) . ': ' . (is_float($value) ? number_format((float) $old, 2) . ' to ' . number_format($value, 2) : (($old ?: 'none') . ' to ' . ($value ?: 'none'))) . '.',
+            };
+        }
+
+        return $out;
+    }
+
+    /**
+     * Every edit is kept (Activity log, shown under the receipt as its edit history) and, when something
+     * changed, the people who look after receipts and the company's managers are told.
+     */
+    protected function recordEdit(Request $request, ProductReceipt $receipt, array $changes): void
+    {
+        if (!$changes) {
+            return;
+        }
+        $user = $request->user();
+        $number = $this->shortNumber($receipt);
+        try {
+            \App\Models\ActivityLog::logActivity('product_receipt_edited', "Goods receipt {$number} edited", $user, [
+                'receipt_id' => $receipt->id,
+                'receipt_number' => $number,
+                'changes' => $changes,
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning('Receipt edit history not saved', ['receipt_id' => $receipt->id, 'error' => $e->getMessage()]);
+        }
+
+        $who = trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')) ?: ($user->name ?? 'Someone');
+        app(\App\Services\NotificationService::class)->notifyPermission(
+            $receipt->company_id,
+            ['can_update_product_receipts'],
+            new \App\Notifications\SystemAlert(
+                'action',
+                "Goods receipt {$number} edited",
+                "{$who}: " . Str::limit(implode(' ', $changes), 400),
+                '/product-receipt?receipt=' . $receipt->id,
+                ['type' => 'product_receipt_edited', 'receipt_id' => $receipt->id],
+            ),
+            $user->id,
+        );
+    }
+
+    /** A line added while editing a receipt: received as on a new receipt (line, batch, stock). */
+    protected function receiveNewLine(ProductReceipt $receipt, array $item, string $companyId, ?string $supplierId, $receivedBy): \App\Models\ProductReceiptItem
+    {
+        $product = !empty($item['product_id']) ? \App\Models\Product::find($item['product_id']) : null;
+        if (!$product) {
+            throw new \InvalidArgumentException('Pick the item on every new line.');
+        }
+        $line = \App\Models\ProductReceiptItem::create([
+            'id' => (string) Str::uuid(),
+            'company_id' => $companyId,
+            'product_receipt_id' => $receipt->id,
+            'product_id' => $product->id,
+            'variant_id' => $item['variant_id'] ?? null,
+            'quantity' => (int) $item['quantity'],
+            'unit_price' => $item['unit_price'] ?? null,
+            'expiry_date' => $item['expiry_date'] ?? null,
+            'notes' => $item['notes'] ?? null,
+            'batch_number' => ($item['batch_number'] ?? null) ?: null,
+            'lot_number' => $item['lot_number'] ?? null,
+            'manufacture_date' => $item['manufacture_date'] ?? null,
+            'supplier' => $item['supplier'] ?? null,
+            'supplier_id' => $item['supplier_id'] ?? $supplierId,
+            'purchase_order_item_id' => $item['purchase_order_item_id'] ?? null,
+        ]);
+
+        // Every received line gets a batch, so the item's stock stays the sum of its batches.
+        \App\Models\InventoryBatch::create([
+            'id' => (string) Str::uuid(),
+            'company_id' => $companyId,
+            'store_id' => $receipt->store_id,
+            'product_id' => $product->id,
+            'variant_id' => $item['variant_id'] ?? null,
+            'batch_number' => ($item['batch_number'] ?? null) ?: \App\Models\InventoryBatch::generateBatchNumber($companyId, $product->id),
+            'lot_number' => $item['lot_number'] ?? null,
+            'quantity_received' => (int) $item['quantity'],
+            'quantity_available' => (int) $item['quantity'],
+            'quantity_allocated' => 0,
+            'quantity_sold' => 0,
+            'quantity_damaged' => 0,
+            'quantity_expired' => 0,
+            'manufacture_date' => $item['manufacture_date'] ?? null,
+            'expiry_date' => $item['expiry_date'] ?? null,
+            'received_date' => $receipt->created_at ?? now(),
+            'unit_cost' => $item['unit_cost'] ?? $item['unit_price'] ?? null,
+            'selling_price' => $item['unit_price'] ?? null,
+            'status' => 'active',
+            'supplier_id' => $item['supplier_id'] ?? $supplierId,
+            'product_receipt_id' => $receipt->id,
+            'notes' => $item['notes'] ?? null,
+        ]);
+        if ($line->batch_number === null) {
+            $line->batch_number = \App\Models\InventoryBatch::where('product_receipt_id', $receipt->id)->where('product_id', $product->id)->latest('created_at')->value('batch_number');
+            $line->saveQuietly();
+        }
+
+        if (!empty($item['variant_id'])) {
+            \App\Models\ProductVariant::whereKey($item['variant_id'])->increment('stock_quantity', (int) $item['quantity']);
+            $this->receivingService()->syncParentStock($product);
+        } else {
+            $product->increment('stock_quantity', (int) $item['quantity']);
+        }
+
+        return $line;
     }
 
     // Dated on the receipt, not the edit, so stock reports place it in the period it arrived.

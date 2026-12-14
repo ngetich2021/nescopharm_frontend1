@@ -70,12 +70,18 @@ import { ShieldAlert } from "lucide-react";
 
 interface ProductReceiptItem {
   id: string;
+  // A line already on the receipt: saved in place (its batch, stock and sale costs follow).
+  existing?: boolean;
   product_id: string;
   variant_id?: string | null;
+  purchase_order_item_id?: string | null;
   quantity: number;
   unit_price: number;
+  batch_number?: string | null;
   expiry_date?: string | null;
   notes?: string | null;
+  // How many from this line's batch have already been sold/dispatched/returned: the least it can go down to.
+  gone_out?: number;
   product?: Product;
   variant?: any;
 }
@@ -272,15 +278,20 @@ export function EditProductReceiptModal({
       }
       setImportCosts(loadedCosts);
 
-      // Convert existing items to the correct format
-      const convertedItems: ProductReceiptItem[] = receiptData.product_receipt_items?.map((item, index) => ({
+      // Existing lines keep their id, so saving corrects them in place.
+      const lineBatches = response.line_batches || {};
+      const convertedItems: ProductReceiptItem[] = receiptData.product_receipt_items?.map((item: any, index: number) => ({
         id: item.id || `existing-${index}`,
+        existing: !!item.id,
         product_id: item.product_id,
         variant_id: item.variant_id,
-        quantity: item.quantity,
-        unit_price: parseFloat(item.unit_price.toString()),
-        expiry_date: item.expiry_date,
+        purchase_order_item_id: item.purchase_order_item_id ?? null,
+        quantity: Number(item.quantity),
+        unit_price: parseFloat(String(item.unit_price ?? 0)),
+        batch_number: item.batch_number ?? lineBatches[item.id]?.batch_number ?? null,
+        expiry_date: item.expiry_date ? String(item.expiry_date).slice(0, 10) : null,
         notes: item.notes,
+        gone_out: lineBatches[item.id]?.gone_out ?? 0,
         product: item.product as any,
         variant: item.variant,
       })) || [];
@@ -535,6 +546,14 @@ export function EditProductReceiptModal({
         });
         return false;
       }
+      if (item.existing && (item.gone_out || 0) > 0 && item.quantity < (item.gone_out || 0)) {
+        toast({
+          title: "Quantity too low",
+          description: `${item.product?.name || "An item"}: ${item.gone_out} from batch ${item.batch_number || ""} have already been sold or dispatched, so the quantity cannot go below ${item.gone_out}.`,
+          variant: "destructive",
+        });
+        return false;
+      }
       if (item.unit_price < 0) {
         toast({
           title: "Validation Error",
@@ -574,16 +593,20 @@ export function EditProductReceiptModal({
         document_type: documentType || "receipt",
         reference_number: referenceNumber.trim(),
         store_id: storeId,
-        shipping_cost: 0,
-        logistics_cost: 0,
+        // Kept as recorded (no box for them here); they used to be wiped to 0 on every edit.
+        shipping_cost: parseFloat(shippingCost) || 0,
+        logistics_cost: parseFloat(logisticsCost) || 0,
         ...Object.fromEntries(
           Object.entries(importCosts).map(([k, v]) => [k, parseFloat(v) || 0])
         ),
         items: items.map(item => ({
+          ...(item.existing ? { id: item.id } : {}),
           product_id: item.product_id,
           variant_id: item.variant_id,
+          purchase_order_item_id: item.existing ? item.purchase_order_item_id ?? null : null,
           quantity: item.quantity,
           unit_price: item.unit_price,
+          batch_number: item.batch_number?.trim() || null,
           expiry_date: item.expiry_date,
           notes: item.notes,
         })),
@@ -593,8 +616,10 @@ export function EditProductReceiptModal({
       const result = await updateProductReceiptFull(productReceipt.id, payload);
 
       toast({
-        title: "Success! ✅",
-        description: "Product receipt updated successfully",
+        title: "Receipt updated",
+        description: result.changes && result.changes.length > 0
+          ? result.changes.join(" ")
+          : "Nothing had changed.",
       });
 
       if (result.pricing_warnings && result.pricing_warnings.length > 0) {
@@ -609,8 +634,8 @@ export function EditProductReceiptModal({
       onSuccess();
     } catch (error: any) {
       toast({
-        title: "Error",
-        description: error.message || "Failed to update product receipt",
+        title: "Receipt not saved",
+        description: errorText(error, "The receipt could not be saved. Check the lines and try again."),
         variant: "destructive",
       });
     } finally {
@@ -633,7 +658,9 @@ export function EditProductReceiptModal({
         <DialogHeader>
           <DialogTitle>Edit Product Receipt</DialogTitle>
           <DialogDescription>
-            Update the product receipt details
+            Correct quantities, buying prices, batches and costs. Saving also corrects the item&apos;s stock and batch,
+            the cost on goods already sold from it (so profit is right), the purchase order and the supplier invoice.
+            Every edit is recorded in the receipt&apos;s edit history.
           </DialogDescription>
         </DialogHeader>
         <Form {...form}>
@@ -1132,7 +1159,7 @@ export function EditProductReceiptModal({
                                         disabled={isSubmitting}
                                       >
                                         <span className="truncate flex-1 text-left">
-                                          {item.product_id ? products.find((product) => product.id === item.product_id)?.name : "Select product"}
+                                          {item.product_id ? (products.find((product) => product.id === item.product_id)?.name || item.product?.name || "Item") : "Select product"}
                                         </span>
                                         <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
                                       </Button>
@@ -1209,13 +1236,18 @@ export function EditProductReceiptModal({
                                   <Label className="text-sm font-medium">Qty *</Label>
                                   <Input
                                     type="number"
-                                    min="1"
+                                    min={Math.max(1, item.gone_out || 0)}
                                     step="1"
                                     value={item.quantity}
                                     onChange={(e) => updateItem(item.id, "quantity", parseInt(e.target.value) || 0)}
                                     disabled={isSubmitting}
-                                    className="h-10"
+                                    className="h-10 min-w-[7rem]"
                                   />
+                                  {item.existing && (item.gone_out || 0) > 0 && (
+                                    <p className="text-xs text-muted-foreground">
+                                      {(item.gone_out || 0).toLocaleString()} already sold/dispatched - min {(item.gone_out || 0).toLocaleString()}
+                                    </p>
+                                  )}
                                 </div>
 
                                 <div className="space-y-2 md:col-span-1 lg:col-span-1">
@@ -1227,12 +1259,23 @@ export function EditProductReceiptModal({
                                     value={item.unit_price}
                                     onChange={(e) => updateItem(item.id, "unit_price", parseFloat(e.target.value) || 0)}
                                     disabled={isSubmitting}
+                                    className="h-10 min-w-[7rem]"
+                                  />
+                                  <p className="text-xs text-muted-foreground">Buying price per piece</p>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                <div className="space-y-2">
+                                  <Label className="text-sm font-medium">Batch No.</Label>
+                                  <Input
+                                    value={item.batch_number || ""}
+                                    onChange={(e) => updateItem(item.id, "batch_number", e.target.value)}
+                                    placeholder="Batch number"
+                                    disabled={isSubmitting}
                                     className="h-10"
                                   />
                                 </div>
-                              </div>
-                              
-                              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                 <div className="space-y-2">
                                   <Label className="text-sm font-medium">Expiry Date (Optional)</Label>
                                   <Input

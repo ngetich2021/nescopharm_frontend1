@@ -251,10 +251,7 @@ export function ProductReceiptPage() {
     fetchProductReceipts(true);
     // Invalidate summary cache to trigger refresh
     invalidateCacheKey("product_receipt_summary");
-    toast({
-      title: "Success",
-      description: "Product receipt updated successfully.",
-    });
+    // The edit form's own message says what changed.
   };
 
   const handleDeleteSuccess = () => {
