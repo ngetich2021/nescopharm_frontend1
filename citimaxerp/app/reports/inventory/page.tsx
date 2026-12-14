@@ -71,8 +71,13 @@ const EXPIRY_WARN_DAYS = 90
 const qty = (n: unknown) => (n === null || n === undefined || n === "" ? "-" : Number(n).toLocaleString())
 const money = (n: unknown) =>
   n === null || n === undefined ? "-" : Number(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-// Profit % = profit / cost x 100; "-" without a cost.
-const pctText = (p: unknown) => (p === null || p === undefined || p === "" ? "-" : `${Number(p).toLocaleString(undefined, { maximumFractionDigits: 1 })}%`)
+// Margin % = profit / sales value (excl. VAT) x 100; Markup % = profit / cost x 100; "-" without a base.
+const pctText = (p: unknown) => (p === null || p === undefined || p === "" ? "-" : `${Number(p).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`)
+const pctOf = (profit: number, base: number) => (base > 0 ? Math.round((profit / base) * 10000) / 100 : null)
+// Credit-note rows (Less credit notes / Net) put their figure under the matching column.
+type CreditRow = { label: string; value: string; cost: string; profit: string; margin: string; markup: string; bold?: boolean }
+const creditCell = (fr: CreditRow, key: string) =>
+  key === "sales_revenue" ? fr.value : key === "cost_of_sales" ? fr.cost : key === "gross_profit" ? fr.profit : key === "margin_pct" ? fr.margin : key === "markup_pct" ? fr.markup : ""
 const isLine = (r: Row) => r.row_type !== "parent"
 const sumOf = (rows: Row[], key: string) => rows.filter(isLine).reduce((s, r) => s + Number(r[key] || 0), 0)
 
@@ -534,10 +539,10 @@ export default function InventoryReportPage() {
           },
           { key: "closing_stock", header: "Closing", align: "right", render: (r) => qty(r.closing_stock), total: (rows) => qty(sumOf(rows, "closing_stock")) },
           { key: "closing_stock_value", header: "Closing Value (KES)", align: "right", render: (r) => money(r.closing_stock_value), total: (rows) => money(sumOf(rows, "closing_stock_value")) },
-          // Total value (as invoiced, incl. VAT) - cost value = gross profit.
+          // Total value (selling price excl. VAT) - cost value = gross profit.
           {
             key: "sales_revenue",
-            header: "Total Value (KES)",
+            header: "Total Value excl. VAT (KES)",
             align: "right",
             render: (r) => money(r.sales_revenue),
             total: (rows) => money(rows.filter((r) => r.row_type !== "size").reduce((s, r) => s + Number(r.sales_revenue || 0), 0)),
@@ -556,19 +561,19 @@ export default function InventoryReportPage() {
             render: (r) => <span className={cn(Number(r.gross_profit) < 0 && "text-red-600")}>{money(r.gross_profit)}</span>,
             total: (rows) => money(rows.filter((r) => r.row_type !== "size").reduce((s, r) => s + Number(r.gross_profit || 0), 0)),
           },
-          {
-            // Profit % = gross profit / cost x 100 (on cost).
-            key: "profit_pct",
-            header: "Profit %",
+          // Margin % = gross profit / total value (excl. VAT); Markup % = gross profit / cost value.
+          ...(["margin_pct", "markup_pct"] as const).map((key): Column => ({
+            key,
+            header: key === "margin_pct" ? "Margin %" : "Markup %",
             align: "right",
-            render: (r) => <span className={cn(r.profit_pct !== null && Number(r.profit_pct) < 0 && "text-red-600")}>{pctText(r.profit_pct)}</span>,
-            exportValue: (r) => (r.profit_pct === null || r.profit_pct === undefined ? "" : `${r.profit_pct}%`),
+            render: (r) => <span className={cn(r[key] !== null && Number(r[key]) < 0 && "text-red-600")}>{pctText(r[key])}</span>,
+            exportValue: (r) => (r[key] === null || r[key] === undefined ? "" : pctText(r[key])),
             total: (rows) => {
               const top = rows.filter((r) => r.row_type !== "size")
-              const cost = top.reduce((s, r) => s + Number(r.cost_of_sales || 0), 0)
-              return pctText(cost > 0 ? Math.round((top.reduce((s, r) => s + Number(r.gross_profit || 0), 0) / cost) * 1000) / 10 : null)
+              const sum = (k: string) => top.reduce((s, r) => s + Number(r[k] || 0), 0)
+              return pctText(pctOf(sum("gross_profit"), sum(key === "margin_pct" ? "sales_revenue" : "cost_of_sales")))
             },
-          },
+          })),
           { key: "months_of_stock", header: "Cover", align: "right", render: (r) => (r.months_of_stock === null || r.months_of_stock === undefined ? "-" : `${r.months_of_stock} mo`) },
           {
             key: "needs_reorder",
@@ -692,9 +697,14 @@ export default function InventoryReportPage() {
     const numbers = Array.from(new Set(top.flatMap((r) => (r.credit_notes as string[] | undefined) ?? []))).sort()
     const netCost = cost - cCost
     const netProfit = profit - (cValue - cCost)
-    return { cValue, cCost, cUncosted, numbers, netValue: value - cValue, netCost, netProfit, netPct: netCost > 0 ? Math.round((netProfit / netCost) * 1000) / 10 : null }
+    const netValue = value - cValue
+    return {
+      cValue, cCost, cUncosted, numbers, netValue, netCost, netProfit,
+      margin: pctOf(profit, value), markup: pctOf(profit, cost),
+      netMargin: pctOf(netProfit, netValue), netMarkup: pctOf(netProfit, netCost),
+    }
   }, [reportType, totalRows])
-  const creditRows: { label: string; value: string; cost: string; profit: string; pct: string; bold?: boolean }[] = shown && showCredit
+  const creditRows: CreditRow[] = shown && showCredit
     ? [
         {
           label: shown.numbers.length
@@ -703,9 +713,10 @@ export default function InventoryReportPage() {
           value: shown.cValue ? `-${money(shown.cValue)}` : money(0),
           cost: shown.cCost ? `-${money(shown.cCost)}` : money(0),
           profit: shown.cValue ? `-${money(shown.cValue - shown.cCost)}` : money(0),
-          pct: "",
+          margin: "",
+          markup: "",
         },
-        { label: "Net (after credit notes)", value: money(shown.netValue), cost: money(shown.netCost), profit: money(shown.netProfit), pct: pctText(shown.netPct), bold: true },
+        { label: "Net (after credit notes)", value: money(shown.netValue), cost: money(shown.netCost), profit: money(shown.netProfit), margin: pctText(shown.netMargin), markup: pctText(shown.netMarkup), bold: true },
       ]
     : []
 
@@ -739,7 +750,7 @@ export default function InventoryReportPage() {
               const t = i > 1 && c.total ? c.total(totalRows) : ""
               return typeof t === "string" || typeof t === "number" ? t : "" // coloured totals (movement) stay off
             }),
-            ...creditRows.map((fr) => columns.map((c, i): ExportCell => (i === 1 ? fr.label : c.key === "sales_revenue" ? fr.value : c.key === "cost_of_sales" ? fr.cost : c.key === "gross_profit" ? fr.profit : c.key === "profit_pct" ? fr.pct : ""))),
+            ...creditRows.map((fr) => columns.map((c, i): ExportCell => (i === 1 ? fr.label : creditCell(fr, c.key)))),
           ]
         : undefined,
     }
@@ -806,7 +817,7 @@ export default function InventoryReportPage() {
             label="Gross Profit"
             value={`KES ${money(shown && showCredit ? shown.netProfit : summary.total_gross_profit)}`}
             hint={[
-              showCredit && shown?.netPct !== null && shown?.netPct !== undefined ? `${pctText(shown.netPct)} on cost` : null,
+              shown ? `Margin ${pctText(showCredit ? shown.netMargin : shown.margin)} · Markup ${pctText(showCredit ? shown.netMarkup : shown.markup)}` : null,
               showCredit && shown?.numbers.length ? "after credit notes" : null,
               period ? `${period.date_from} to ${period.date_to}` : null,
             ].filter(Boolean).join(" · ")}
@@ -1159,7 +1170,7 @@ export default function InventoryReportPage() {
                       </TableCell>
                       {columns.slice(2).map((c) => (
                         <TableCell key={c.key} className={cn("py-2 text-sm tabular-nums", fr.bold && "font-semibold", c.align === "right" && "text-right", c.align === "center" && "text-center")}>
-                          {c.key === "sales_revenue" ? fr.value : c.key === "cost_of_sales" ? fr.cost : c.key === "gross_profit" ? fr.profit : c.key === "profit_pct" ? fr.pct : ""}
+                          {creditCell(fr, c.key)}
                         </TableCell>
                       ))}
                     </TableRow>

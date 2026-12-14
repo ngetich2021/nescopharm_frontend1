@@ -87,8 +87,10 @@ class CreditNoteProfitService
                 'unit' => $l->unit ?: 'pcs',
                 'quantity' => $l->q,
                 'unit_price' => round($l->p, 2),
-                // As credited: after discount, including VAT (what the credit note and Sales Accounts show).
-                'amount' => round($l->q * $l->p - $l->d + $l->t, 2),
+                // As credited: after discount, EXCLUDING VAT (profit reports work on selling price excl. VAT);
+                // its VAT beside it (amount + vat = what the credit note shows).
+                'amount' => round($l->q * $l->p - $l->d, 2),
+                'vat' => round($l->t, 2),
                 'cost' => $unit === null ? null : round($unit * $l->q, 2),
                 'cost_source' => $source,
             ];

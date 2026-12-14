@@ -248,7 +248,8 @@ class ReportService
         $priceList = implode(',', $priceLists);
         $onList = $priceLists ? self::onPriceListsSql($priceLists) : 'TRUE';
         $listSoldBaseUnits = "SUM(CASE WHEN {$onList} THEN COALESCE(order_items.base_quantity, order_items.quantity) ELSE 0 END)";
-        $listRevenue = "SUM(CASE WHEN {$onList} THEN order_items.quantity * order_items.unit_price + COALESCE(order_items.tax_amount, 0) ELSE 0 END)";
+        // Sales value is the selling price EXCLUDING VAT (VAT is owed to KRA, not profit).
+        $listRevenue = "SUM(CASE WHEN {$onList} THEN order_items.quantity * order_items.unit_price ELSE 0 END)";
 
         // Sales that took stock between two moments, per size and per item without a size. A deleted
         // order gave its stock back, so it is not a sale.
@@ -350,8 +351,9 @@ class ReportService
                 'sales_revenue' => round($revenue, 2),
                 'gross_profit' => round($revenue - ($quantitySold * $unitCost), 2),
                 'cost_of_sales' => round($quantitySold * $unitCost, 2),
-                // Profit % = gross profit / cost x 100 (on cost, as the user defines it).
-                'profit_pct' => $quantitySold * $unitCost > 0 ? round(($revenue - $quantitySold * $unitCost) / ($quantitySold * $unitCost) * 100, 1) : null,
+                // Margin % = gross profit / sales value (excl. VAT); Markup % = gross profit / cost.
+                'margin_pct' => self::marginPct($revenue - $quantitySold * $unitCost, $revenue),
+                'markup_pct' => self::markupPct($revenue - $quantitySold * $unitCost, $quantitySold * $unitCost),
                 'avg_monthly_sales' => round($avgMonthlySales, 1),
                 'months_of_stock' => $monthsOfStock,
                 'needs_reorder' => $avgMonthlySales > 0 && $monthsOfStock < 3,
@@ -377,7 +379,8 @@ class ReportService
             $row['sales_revenue'] = round($sizes->sum('sales_revenue') + (float) ($unsized->revenue ?? 0), 2);
             $row['gross_profit'] = round($sizes->sum('gross_profit') + (float) ($unsized->revenue ?? 0), 2);
             $row['cost_of_sales'] = round($sizes->sum('cost_of_sales'), 2);
-            $row['profit_pct'] = $row['cost_of_sales'] > 0 ? round($row['gross_profit'] / $row['cost_of_sales'] * 100, 1) : null;
+            $row['margin_pct'] = self::marginPct($row['gross_profit'], $row['sales_revenue']);
+            $row['markup_pct'] = self::markupPct($row['gross_profit'], $row['cost_of_sales']);
             $row['avg_monthly_sales'] = null;
             $row['months_of_stock'] = null;
             $row['needs_reorder'] = $sizes->contains('needs_reorder', true);
@@ -454,7 +457,8 @@ class ReportService
                 'total_sales_value' => $salesValue,
                 'total_gross_profit' => $grossBefore,
                 'total_cost_of_sales' => $costOfSales,
-                'total_profit_pct' => $costOfSales > 0 ? round($grossBefore / $costOfSales * 100, 1) : null,
+                'total_margin_pct' => self::marginPct($grossBefore, $salesValue),
+                'total_markup_pct' => self::markupPct($grossBefore, $costOfSales),
                 'credit_notes' => [
                     'count' => $credits->pluck('credit_note_id')->unique()->count(),
                     'numbers' => $credits->pluck('credit_note_number')->unique()->values()->all(),
@@ -466,7 +470,8 @@ class ReportService
                 'net_sales_value' => round($salesValue - $creditValue, 2),
                 'net_cost_value' => $netCost,
                 'net_gross_profit' => $netProfit,
-                'net_profit_pct' => $netCost > 0 ? round($netProfit / $netCost * 100, 1) : null,
+                'net_margin_pct' => self::marginPct($netProfit, round($salesValue - $creditValue, 2)),
+                'net_markup_pct' => self::markupPct($netProfit, $netCost),
                 'reorder_alert_count' => $summaryLines->where('needs_reorder', true)->count(),
             ],
         ];
@@ -749,6 +754,18 @@ class ReportService
     }
 
     /** SQL: the order line was sold on one of these lists (by the code on the line, e.g. "NSPH 012"). */
+    /** Gross profit margin: profit / selling price (excl. VAT) x 100, 2 dp. Null without sales. */
+    public static function marginPct(float $profit, float $sales): ?float
+    {
+        return $sales > 0 ? round($profit / $sales * 100, 2) : null;
+    }
+
+    /** Markup: profit / cost x 100, 2 dp. Null without a cost. */
+    public static function markupPct(float $profit, float $cost): ?float
+    {
+        return $cost > 0 ? round($profit / $cost * 100, 2) : null;
+    }
+
     private static function onPriceListsSql(array $priceLists): string
     {
         $pdo = DB::getPdo();
@@ -796,7 +813,8 @@ class ReportService
                 DB::raw("coalesce(nullif(trim(customers.business_name), ''), customers.name) as customer_name"),
                 DB::raw('COALESCE(order_items.base_quantity, order_items.quantity) as quantity'),
                 'order_items.unit_price', 'order_items.price_label', 'product_variants.name as size',
-                DB::raw('order_items.quantity * order_items.unit_price + COALESCE(order_items.tax_amount, 0) as value')
+                // Excl. VAT, as the report's Sales Value.
+                DB::raw('order_items.quantity * order_items.unit_price as value')
             )
             ->get();
 

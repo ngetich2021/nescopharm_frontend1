@@ -14,7 +14,8 @@ export interface ProfitLine {
   quantity: number
   pieces?: number // the quantity in pieces (Cost Price and batch cost are per piece)
   unit_price: number
-  sales: number
+  sales: number // selling price excl. VAT, after discount
+  vat?: number // the line's VAT (sales + vat = the invoice line as billed)
   cost: number | null // null: no cost anywhere for the item
   // dispatch: the batches the stock left on; batch: the item's average batch cost; cost_price: its Cost Price.
   cost_source: "dispatch" | "batch" | "cost_price" | "none"
@@ -35,6 +36,7 @@ export interface ProfitCredit {
   quantity: number
   unit_price: number
   amount: number // credited, excl. VAT, after discount
+  vat?: number // its VAT (amount + vat = what the credit note shows)
   cost: number | null // cost of the goods back; null: no cost anywhere (amount still comes off sales)
   cost_source: "returned_batch" | "batch" | "cost_price" | "none"
 }

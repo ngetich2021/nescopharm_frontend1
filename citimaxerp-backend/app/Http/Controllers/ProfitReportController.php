@@ -15,8 +15,9 @@ use Illuminate\Support\Facades\DB;
  *  1. the buying cost of the batches the stock actually left on the order's dispatch (the total cost
  *     that left, so pack/piece units cannot skew it), shared between lines of the same item;
  *  2. else the item's average batch cost; 3. else its Cost Price; else no cost (listed as such).
- * Total value (TV) is each line as invoiced, after discount, including VAT, so a month's TV is the
- * Sales Accounts total. Profit = TV - cost value (CV); Profit % = profit / CV x 100. Read-only.
+ * Total value (TV) is each line's selling price as invoiced, after discount, EXCLUDING VAT (its VAT is
+ * returned beside it; TV + VAT = the Sales Accounts total). Gross profit = TV - cost value (CV);
+ * Margin % = profit / TV x 100; Markup % = profit / CV x 100 (worked out on the page). Read-only.
  * Sales before the cutoff never moved stock, so their cost is the item's batch cost or Cost Price.
  */
 class ProfitReportController extends Controller
@@ -104,8 +105,9 @@ class ProfitReportController extends Controller
 
         $out = [];
         foreach ($lines as $l) {
-            // Total value as invoiced: after discount, including VAT (what Sales Accounts shows).
-            $sales = round($l->q * $l->p - $l->d + $l->t, 2);
+            // Total value: the selling price as invoiced, after discount, EXCLUDING VAT (VAT is owed to KRA,
+            // not profit). The line's VAT is returned beside it, so TV + VAT = the invoice / Sales Accounts.
+            $sales = round($l->q * $l->p - $l->d, 2);
             $k = $l->order_id . '|' . $l->product_id;
             $pieces = $piecesOf($l);
             // What the goods cost: the actual cost that left the batches on dispatch (this line's share),
@@ -138,13 +140,14 @@ class ProfitReportController extends Controller
                 'pieces' => round($pieces, 2),
                 'unit_price' => round($l->p, 2),
                 'sales' => $sales,
+                'vat' => round($l->t, 2),
                 'cost' => $cost === null ? null : round($cost, 2),
                 'cost_source' => $source,
             ];
         }
 
-        // VAT is rounded per line here and per invoice on the invoice, so each invoice's last line takes
-        // the cents that make its lines add up to the invoice total (Sales Accounts shows that total).
+        // VAT is rounded per line here and per invoice on the invoice, so each invoice's last line's VAT
+        // takes the cents that make its lines (value + VAT) add up to the invoice total (Sales Accounts).
         $totals = [];
         $last = [];
         foreach ($lines as $l) {
@@ -154,10 +157,10 @@ class ProfitReportController extends Controller
             $last[$row['invoice_id']] = $i;
         }
         foreach ($last as $invoiceId => $i) {
-            $sum = array_sum(array_map(fn ($r) => $r['invoice_id'] === $invoiceId ? $r['sales'] : 0, $out));
+            $sum = array_sum(array_map(fn ($r) => $r['invoice_id'] === $invoiceId ? $r['sales'] + $r['vat'] : 0, $out));
             $diff = round((float) $totals[$invoiceId] - $sum, 2);
             if ($diff != 0.0 && abs($diff) < 1) {
-                $out[$i]['sales'] = round($out[$i]['sales'] + $diff, 2);
+                $out[$i]['vat'] = round($out[$i]['vat'] + $diff, 2);
             }
         }
 
