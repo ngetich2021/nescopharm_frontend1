@@ -34,7 +34,7 @@ const SOURCES: Record<ProfitLine["cost_source"], string> = {
 
 /**
  * Percentages, 2 dp, null without a base. Values are selling prices EXCLUDING VAT.
- * Margin % = profit ÷ total value × 100; Markup % = profit ÷ cost × 100.
+ * Markup % = profit ÷ cost × 100; Profitability % (margin) = profit ÷ total value × 100.
  * (Selling 16,071.43 at cost 11,571.43: profit 4,500.00, margin 28.00%, markup 38.89%.)
  */
 const pct = (profit: number, base: number) => (base > 0 ? Math.round((profit / base) * 10000) / 100 : null)
@@ -66,7 +66,7 @@ function summarise(key: string, name: string, rows: ProfitLine[], sub?: string):
 /**
  * Reports > Profit: sales from the go-live date on at the invoice price (negotiated prices included),
  * against the buying cost of the batches the goods left from. By price list, by product, or line by
- * line; values excl. VAT, Margin % = profit ÷ value, Markup % = profit ÷ cost. Tables scroll in a screen-high box, so the sideways scrollbar
+ * line; values excl. VAT, Markup % = profit ÷ cost, Profitability % = profit ÷ value. Tables scroll in a screen-high box, so the sideways scrollbar
  * is always in view.
  */
 export default function ProfitReportPage() {
@@ -200,14 +200,14 @@ export default function ProfitReportPage() {
         fileName: `profit-invoice-lines-${from}-to-${to}`,
         title: "Profit - Invoice Lines",
         subtitle: `${range} · values excl. VAT`,
-        headers: ["S/No", "Invoice", "Date", "Customer", "Item", "Price Code", "Qty", "Per", "Rate", "Total Value (excl. VAT)", "Cost Value", "Gross Profit (TV - CV)", "Margin %", "Markup %", "Cost From"],
+        headers: ["S/No", "Invoice", "Date", "Customer", "Item", "Price Code", "Qty", "Per", "Rate", "Total Value (excl. VAT)", "Cost Value", "Gross Profit (TV - CV)", "Markup %", "Profitability %", "Cost From"],
         moneyColumns: [8, 9, 10, 11],
-        rows: rows.map((r, i) => [i + 1, r.invoice_number, dmy(r.invoice_date), r.customer ?? "", r.description, r.price_code ?? "", r.quantity, r.unit, r.unit_price, r.sales, r.cost, r.profit, pctText(r.margin), pctText(r.markup), SOURCES[r.cost_source]]),
+        rows: rows.map((r, i) => [i + 1, r.invoice_number, dmy(r.invoice_date), r.customer ?? "", r.description, r.price_code ?? "", r.quantity, r.unit, r.unit_price, r.sales, r.cost, r.profit, pctText(r.markup), pctText(r.margin), SOURCES[r.cost_source]]),
         footer: [
-          ["", totalLabel, "", "", "", "", totals.quantity, "", "", totals.sales, totals.cost, totals.profit, pctText(totals.margin), pctText(totals.markup), ""],
+          ["", totalLabel, "", "", "", "", totals.quantity, "", "", totals.sales, totals.cost, totals.profit, pctText(totals.markup), pctText(totals.margin), ""],
           ...(!showCredit ? [] : [
             ["", creditLabel, "", "", "", "", -credits.quantity, "", "", -credits.amount, -credits.cost, -credits.profit, "", "", ""],
-            ["", "Net (after credit notes)", "", "", "", "", totals.quantity - credits.quantity, "", "", net.sales, net.cost, net.profit, pctText(net.margin), pctText(net.markup), ""],
+            ["", "Net (after credit notes)", "", "", "", "", totals.quantity - credits.quantity, "", "", net.sales, net.cost, net.profit, pctText(net.markup), pctText(net.margin), ""],
           ]),
         ],
       }
@@ -217,14 +217,14 @@ export default function ProfitReportPage() {
       fileName: `profit-${view === "list" ? "by-price-list" : "by-product"}-${from}-to-${to}`,
       title: `Profit - ${viewName}`,
       subtitle: `${range} · values excl. VAT`,
-      headers: ["S/No", view === "list" ? "Price List" : "Item", ...(view === "product" ? ["Price Codes"] : []), "Lines", "Qty", "Total Value (excl. VAT)", "Cost Value", "Gross Profit (TV - CV)", "Margin %", "Markup %"],
+      headers: ["S/No", view === "list" ? "Price List" : "Item", ...(view === "product" ? ["Price Codes"] : []), "Lines", "Qty", "Total Value (excl. VAT)", "Cost Value", "Gross Profit (TV - CV)", "Markup %", "Profitability %"],
       moneyColumns: view === "product" ? [5, 6, 7] : [4, 5, 6],
-      rows: rows.map((r, i) => [i + 1, r.name, ...(view === "product" ? [r.sub ?? ""] : []), r.lines, r.quantity, r.sales, r.cost, r.profit, pctText(r.margin), pctText(r.markup)]),
+      rows: rows.map((r, i) => [i + 1, r.name, ...(view === "product" ? [r.sub ?? ""] : []), r.lines, r.quantity, r.sales, r.cost, r.profit, pctText(r.markup), pctText(r.margin)]),
       footer: [
-        ["", totalLabel, ...(view === "product" ? [""] : []), totals.lines, totals.quantity, totals.sales, totals.cost, totals.profit, pctText(totals.margin), pctText(totals.markup)],
+        ["", totalLabel, ...(view === "product" ? [""] : []), totals.lines, totals.quantity, totals.sales, totals.cost, totals.profit, pctText(totals.markup), pctText(totals.margin)],
         ...(!showCredit ? [] : [
           ["", creditLabel, ...(view === "product" ? [""] : []), "", -credits.quantity, -credits.amount, -credits.cost, -credits.profit, "", ""],
-          ["", "Net (after credit notes)", ...(view === "product" ? [""] : []), "", totals.quantity - credits.quantity, net.sales, net.cost, net.profit, pctText(net.margin), pctText(net.markup)],
+          ["", "Net (after credit notes)", ...(view === "product" ? [""] : []), "", totals.quantity - credits.quantity, net.sales, net.cost, net.profit, pctText(net.markup), pctText(net.margin)],
         ]),
       ],
     }
@@ -249,7 +249,7 @@ export default function ProfitReportPage() {
             <h1 className="text-3xl font-bold tracking-tight">Profit</h1>
             <p className="text-muted-foreground">
               Total value (TV) is each invoice line&apos;s selling price after discount, <strong>excluding VAT</strong> (VAT is owed to KRA, not profit).
-              Cost value (CV) is what the goods cost. Gross profit = TV − CV; Margin % = profit ÷ TV × 100; Markup % = profit ÷ CV × 100.
+              Cost value (CV) is what the goods cost. Gross profit = TV − CV; Markup % = profit ÷ CV × 100; Profitability % = profit ÷ TV × 100.
             </p>
             <p className="text-xs text-muted-foreground">
               VAT on these {showCredit ? "sales less credit notes" : "sales"}: KES {kes(shownTotals.vat)} - TV + VAT = KES {kes(shownTotals.sales + shownTotals.vat)} (the Sales Accounts total).
@@ -271,8 +271,8 @@ export default function ProfitReportPage() {
           <Stat icon={<ShoppingCart className="h-5 w-5" />} tone="bg-blue-100 text-blue-700" label={showCredit ? "Net total value (excl. VAT)" : "Total value (excl. VAT)"} value={`KES ${kes(shownTotals.sales)}`} />
           <Stat icon={<Coins className="h-5 w-5" />} tone="bg-slate-100 text-slate-600" label={showCredit ? "Net cost value" : "Cost value"} value={`KES ${kes(shownTotals.cost)}`} />
           <Stat icon={<TrendingUp className="h-5 w-5" />} tone="bg-emerald-100 text-emerald-700" label={showCredit ? "Net gross profit (after credit notes)" : "Gross profit (before credit notes)"} value={`KES ${kes(shownTotals.profit)}`} />
-          <Stat icon={<Percent className="h-5 w-5" />} tone="bg-rose-100 text-rose-700" label="Gross profit margin (on price)" value={pctText(shownTotals.margin)} />
-          <Stat icon={<Percent className="h-5 w-5" />} tone="bg-amber-100 text-amber-700" label="Markup (on cost)" value={pctText(shownTotals.markup)} />
+          <Stat icon={<Percent className="h-5 w-5" />} tone="bg-amber-100 text-amber-700" label="Markup % (on cost)" value={pctText(shownTotals.markup)} />
+          <Stat icon={<Percent className="h-5 w-5" />} tone="bg-rose-100 text-rose-700" label="Profitability % (on selling price)" value={pctText(shownTotals.margin)} />
         </div>
 
         {data && <NoCostPanel lines={data.lines} credits={showCredit ? data.credits : []} onFixed={reloadQuietly} />}
@@ -379,8 +379,8 @@ export default function ProfitReportPage() {
                   <Sortable k="sales" label="Total Value excl. VAT (KES)" right />
                   <Sortable k="cost" label="Cost Value (KES)" right />
                   <Sortable k="profit" label="Gross Profit (TV − CV)" right />
-                  <Sortable k="margin" label="Margin %" right />
                   <Sortable k="markup" label="Markup %" right />
+                  <Sortable k="margin" label="Profitability %" right />
                   {view === "lines" && <Sortable k="cost_source" label="Cost From" />}
                 </TableRow>
               </TableHeader>
@@ -406,8 +406,8 @@ export default function ProfitReportPage() {
                       <TableCell className="text-right tabular-nums">{kes(r.sales)}</TableCell>
                       <TableCell className="text-right tabular-nums">{money(r.cost)}</TableCell>
                       <TableCell className={`text-right tabular-nums ${r.profit !== null && r.profit < 0 ? "text-red-600" : ""}`}>{money(r.profit)}</TableCell>
-                      <TableCell className="text-right"><PctBadge p={r.margin} /></TableCell>
                       <TableCell className="text-right tabular-nums">{pctText(r.markup)}</TableCell>
+                      <TableCell className="text-right"><PctBadge p={r.margin} /></TableCell>
                       <TableCell className="whitespace-nowrap text-xs text-muted-foreground">{SOURCES[r.cost_source]}</TableCell>
                     </TableRow>
                   ))
@@ -425,8 +425,8 @@ export default function ProfitReportPage() {
                       <TableCell className="text-right tabular-nums">{kes(r.sales)}</TableCell>
                       <TableCell className="text-right tabular-nums">{kes(r.cost)}</TableCell>
                       <TableCell className={`text-right tabular-nums ${r.profit < 0 ? "text-red-600" : ""}`}>{kes(r.profit)}</TableCell>
-                      <TableCell className="text-right"><PctBadge p={r.margin} /></TableCell>
                       <TableCell className="text-right tabular-nums">{pctText(r.markup)}</TableCell>
+                      <TableCell className="text-right"><PctBadge p={r.margin} /></TableCell>
                     </TableRow>
                   ))
                 )}
@@ -443,8 +443,8 @@ export default function ProfitReportPage() {
                     <TableCell className="text-right font-semibold tabular-nums">{kes(totals.sales)}</TableCell>
                     <TableCell className="text-right font-semibold tabular-nums">{kes(totals.cost)}</TableCell>
                     <TableCell className="text-right font-semibold tabular-nums">{kes(totals.profit)}</TableCell>
-                    <TableCell className="text-right"><PctBadge p={totals.margin} /></TableCell>
                     <TableCell className="text-right font-semibold tabular-nums">{pctText(totals.markup)}</TableCell>
+                    <TableCell className="text-right"><PctBadge p={totals.margin} /></TableCell>
                     {view === "lines" && <TableCell />}
                   </TableRow>
                   {showCredit && (
@@ -472,8 +472,8 @@ export default function ProfitReportPage() {
                         <TableCell className="text-right font-bold tabular-nums">{kes(net.sales)}</TableCell>
                         <TableCell className="text-right font-bold tabular-nums">{kes(net.cost)}</TableCell>
                         <TableCell className="text-right font-bold tabular-nums">{kes(net.profit)}</TableCell>
-                        <TableCell className="text-right"><PctBadge p={net.margin} /></TableCell>
                         <TableCell className="text-right font-bold tabular-nums">{pctText(net.markup)}</TableCell>
+                        <TableCell className="text-right"><PctBadge p={net.margin} /></TableCell>
                         {view === "lines" && <TableCell />}
                       </TableRow>
                     </>

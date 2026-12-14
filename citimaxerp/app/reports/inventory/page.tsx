@@ -71,7 +71,7 @@ const EXPIRY_WARN_DAYS = 90
 const qty = (n: unknown) => (n === null || n === undefined || n === "" ? "-" : Number(n).toLocaleString())
 const money = (n: unknown) =>
   n === null || n === undefined ? "-" : Number(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-// Margin % = profit / sales value (excl. VAT) x 100; Markup % = profit / cost x 100; "-" without a base.
+// Markup % = profit / cost x 100; Profitability % (margin) = profit / sales value (excl. VAT) x 100; "-" without a base.
 const pctText = (p: unknown) => (p === null || p === undefined || p === "" ? "-" : `${Number(p).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`)
 const pctOf = (profit: number, base: number) => (base > 0 ? Math.round((profit / base) * 10000) / 100 : null)
 // Credit-note rows (Less credit notes / Net) put their figure under the matching column.
@@ -561,10 +561,10 @@ export default function InventoryReportPage() {
             render: (r) => <span className={cn(Number(r.gross_profit) < 0 && "text-red-600")}>{money(r.gross_profit)}</span>,
             total: (rows) => money(rows.filter((r) => r.row_type !== "size").reduce((s, r) => s + Number(r.gross_profit || 0), 0)),
           },
-          // Margin % = gross profit / total value (excl. VAT); Markup % = gross profit / cost value.
-          ...(["margin_pct", "markup_pct"] as const).map((key): Column => ({
+          // Markup % = gross profit / cost value; Profitability % = gross profit / total value (excl. VAT).
+          ...(["markup_pct", "margin_pct"] as const).map((key): Column => ({
             key,
-            header: key === "margin_pct" ? "Margin %" : "Markup %",
+            header: key === "margin_pct" ? "Profitability %" : "Markup %",
             align: "right",
             render: (r) => <span className={cn(r[key] !== null && Number(r[key]) < 0 && "text-red-600")}>{pctText(r[key])}</span>,
             exportValue: (r) => (r[key] === null || r[key] === undefined ? "" : pctText(r[key])),
@@ -817,7 +817,7 @@ export default function InventoryReportPage() {
             label="Gross Profit"
             value={`KES ${money(shown && showCredit ? shown.netProfit : summary.total_gross_profit)}`}
             hint={[
-              shown ? `Margin ${pctText(showCredit ? shown.netMargin : shown.margin)} · Markup ${pctText(showCredit ? shown.netMarkup : shown.markup)}` : null,
+              shown ? `Markup ${pctText(showCredit ? shown.netMarkup : shown.markup)} · Profitability ${pctText(showCredit ? shown.netMargin : shown.margin)}` : null,
               showCredit && shown?.numbers.length ? "after credit notes" : null,
               period ? `${period.date_from} to ${period.date_to}` : null,
             ].filter(Boolean).join(" · ")}
