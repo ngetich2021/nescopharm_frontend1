@@ -71,8 +71,9 @@ class PayrollService
             // Everyone employed during the pay month, judged by their dates, not by whether they are
             // still active today (a month can be processed after someone has left):
             // 1. hired on or before its last day, and
-            // 2. leaving on or after its first day - someone leaving during the month is paid pro rata
-            //    for it, someone leaving later gets the full month.
+            // 2. leaving after its first day - someone leaving during the month is paid pro rata for
+            //    it, someone leaving later gets the full month. A leaving date on the 1st (or before)
+            //    means they are not on that month's payroll at all.
             // Staff with no leaving date count while active; inactive without a date (e.g. suspended)
             // are left out.
             $employees = Employee::where('company_id', $run->company_id)
@@ -81,7 +82,7 @@ class PayrollService
                       ->orWhere('hire_date', '<=', $monthEnd);
                 })
                 ->where(function ($q) use ($monthStart) {
-                    $q->where('termination_date', '>=', $monthStart)
+                    $q->where('termination_date', '>', $monthStart)
                       ->orWhere(fn ($q) => $q->whereNull('termination_date')->whereRaw('is_active = true'));
                 })
                 ->get();

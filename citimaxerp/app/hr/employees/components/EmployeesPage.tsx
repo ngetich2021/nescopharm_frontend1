@@ -200,23 +200,50 @@ export function EmployeesPage() {
     setShowDeleteDialog(true)
   }
 
-  const handleTerminateEmployee = async (employee: Employee) => {
+  // Terminate asks for the leaving date (any date, past or future). It starts on the 1st of this
+  // month: someone leaving on the 1st is not on that month's payroll; a later date is paid pro rata.
+  const firstOfThisMonth = () => {
+    const d = new Date()
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`
+  }
+  const [terminateTarget, setTerminateTarget] = useState<Employee | null>(null)
+  const [terminateDate, setTerminateDate] = useState("")
+  const [terminateReason, setTerminateReason] = useState("")
+  const [isTerminating, setIsTerminating] = useState(false)
+
+  const handleTerminateEmployee = (employee: Employee) => {
+    setTerminateTarget(employee)
+    setTerminateDate(firstOfThisMonth())
+    setTerminateReason("")
+  }
+
+  const confirmTerminate = async () => {
+    if (!terminateTarget) return
+    if (!terminateDate) {
+      toast({ title: "Error", description: "Pick the termination date.", variant: "destructive" })
+      return
+    }
     try {
-      await employeesApi.terminateEmployee(employee.id!, {
-        termination_date: new Date().toISOString().slice(0, 10),
+      setIsTerminating(true)
+      await employeesApi.terminateEmployee(terminateTarget.id!, {
+        termination_date: terminateDate,
+        reason: terminateReason.trim() || undefined,
       })
       toast({
         title: "Success",
-        description: "Employee terminated successfully.",
+        description: `Employee terminated from ${displayDate(new Date(terminateDate))}.`,
       })
+      setTerminateTarget(null)
       fetchEmployees()
       fetchEmployeeStatistics()
     } catch (error: any) {
       toast({
         title: "Error",
-        description: error.message || "Failed to terminate employee.",
+        description: errorText(error, "Could not terminate the employee - check the termination date and try again."),
         variant: "destructive",
       })
+    } finally {
+      setIsTerminating(false)
     }
   }
 
@@ -367,6 +394,47 @@ export function EmployeesPage() {
         onSuccess={handleEditSuccess}
       />
       
+      {/* Terminate Employee Dialog */}
+      <Dialog open={!!terminateTarget} onOpenChange={(o) => { if (!o) setTerminateTarget(null) }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              Terminate {terminateTarget ? `${terminateTarget.first_name} ${terminateTarget.last_name}` : "employee"}
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="space-y-1">
+              <label htmlFor="terminate_date" className="text-sm font-medium">Termination Date</label>
+              <Input
+                id="terminate_date"
+                type="date"
+                value={terminateDate}
+                onChange={(e) => setTerminateDate(e.target.value)}
+              />
+              <p className="text-xs text-gray-500">
+                Any date is allowed. Leaving on the 1st of a month = not on that month&apos;s payroll;
+                a later date is paid for the days up to it.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="terminate_reason" className="text-sm font-medium">Reason (optional)</label>
+              <Input
+                id="terminate_reason"
+                value={terminateReason}
+                onChange={(e) => setTerminateReason(e.target.value)}
+                placeholder="e.g. Resigned"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setTerminateTarget(null)} disabled={isTerminating}>Cancel</Button>
+              <Button variant="destructive" onClick={confirmTerminate} disabled={isTerminating}>
+                {isTerminating ? "Terminating..." : "Terminate"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
       {/* Delete Employee Dialog */}
       <DeleteEmployeeDialog
         employee={selectedEmployee}
