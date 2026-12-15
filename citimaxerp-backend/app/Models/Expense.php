@@ -125,8 +125,8 @@ class Expense extends Model
         if (preg_match('/^(EXP)-(?:[\w-]+)-(\d{4})$/', $value, $matches)) {
             return $matches[1] . '-' . $matches[2];
         }
-        // Fallback: return original
-        return $value;
+        // No number stored (the table has none): the reference the books use, EXP-<first 8 of id>.
+        return $value ?: ($this->id ? 'EXP-' . substr((string) $this->id, 0, 8) : null);
     }
 
     /**
@@ -134,7 +134,7 @@ class Expense extends Model
      *
      * @var array
      */
-    protected $appends = ['formatted_amount'];
+    protected $appends = ['formatted_amount', 'expense_number'];
 
     /**
      * Get the company that owns the expense.

@@ -38,7 +38,7 @@ class DeliveryInvoiceController extends Controller
         }
 
         $query = DeliveryInvoice::with(['orderDispatch.order.customer', 'orderDispatch.order.invoice:id,order_id,invoice_number,file_number', 'deliveryRate', 'createdBy', 'paidBy', 'logistic.deliveryPerson:id,full_name,phone_number',
-                'expense:id,expense_number,expense_date,amount,description,vendor_name,payment_method,status'])
+                'expense:id,expense_date,amount,description,vendor_name,payment_method,status'])
             ->where('company_id', $user->company_id);
 
         // Status filter
@@ -149,7 +149,7 @@ class DeliveryInvoiceController extends Controller
                 'deliveryRate',
                 'createdBy',
                 'paidBy',
-                'expense:id,expense_number,expense_date,amount,description,vendor_name,payment_method,status',
+                'expense:id,expense_date,amount,description,vendor_name,payment_method,status',
                 'company' => function ($query) {
                     $query->select('id', 'name', 'logo_url', 'letterhead_url', 'address', 'phone', 'email');
                 },
@@ -527,7 +527,7 @@ class DeliveryInvoiceController extends Controller
         if ($request->filled('search')) {
             $s = trim($request->input('search'));
             $query->where(fn ($q) => $q->where('description', 'ilike', "%{$s}%")->orWhere('vendor_name', 'ilike', "%{$s}%")
-                ->orWhere('expense_number', 'ilike', "%{$s}%")->orWhereRaw('amount::text = ?', [$s]));
+                ->orWhereRaw('id::text ilike ?', [preg_replace('/^exp-/i', '', $s) . '%'])->orWhereRaw('amount::text = ?', [$s]));
         } else {
             $query->where(fn ($q) => $q->where('account_id', $transport)
                 ->orWhere('description', 'ilike', '%deliver%')->orWhere('description', 'ilike', '%transport%'))

@@ -185,7 +185,7 @@ class SupplierController extends Controller
             ->leftJoin('customers as c', 'c.id', '=', 'o.customer_id')
             ->where('d.supplier_id', $supplier->id)->where('d.status', '!=', 'cancelled')
             ->leftJoin('expenses as x', 'x.id', '=', 'd.expense_id')
-            ->select('d.invoice_number', 'd.transporter_invoice_number', 'd.invoice_date', 'd.created_at', 'd.zone', 'd.expense_id', 'x.expense_date', 'x.expense_number',
+            ->select('d.invoice_number', 'd.transporter_invoice_number', 'd.invoice_date', 'd.created_at', 'd.zone', 'd.expense_id', 'x.expense_date',
                 'd.number_of_cartons', 'd.total_amount', 'd.order_reference', 'o.order_number', DB::raw("coalesce(nullif(trim(c.business_name), ''), c.name) as customer_name"),
                 DB::raw('(SELECT i.file_number FROM invoices i WHERE i.order_id = o.id ORDER BY i.created_at LIMIT 1) as invoice_file_number'))
             ->get();
@@ -209,7 +209,7 @@ class SupplierController extends Controller
                 $entries->push([
                     'date' => substr((string) ($d->expense_date ?? $d->invoice_date ?? $d->created_at), 0, 10),
                     'type' => 'payment',
-                    'reference' => $d->expense_number ? preg_replace('/^(EXP)-[\w-]+-(\d{4})$/', '$1-$2', $d->expense_number) : $d->invoice_number,
+                    'reference' => 'EXP-' . substr((string) $d->expense_id, 0, 8),
                     'description' => "Paid from Petty Cash - {$d->invoice_number}",
                     'billed' => 0.0,
                     'paid' => round((float) $d->total_amount, 2),
