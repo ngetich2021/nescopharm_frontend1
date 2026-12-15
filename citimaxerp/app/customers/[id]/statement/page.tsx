@@ -239,10 +239,11 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
 
     if (!pendingOnly) {
     rows.push(["1. TRANSACTION STATEMENT"])
-    rows.push(["Date", "Reference", "Description", "Debit (KES)", "Credit (KES)", "Balance (KES)"])
+    rows.push(["Date", "Cheque Received", "Reference", "Description", "Debit (KES)", "Credit (KES)", "Balance (KES)"])
     for (const t of transactions) {
       rows.push([
         formatDate(t.date),
+        t.received_date ? formatDate(t.received_date) : "",
         t.reference,
         t.description,
         t.debit ? toNumber(t.debit).toFixed(2) : "",
@@ -250,7 +251,7 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
         toNumber(t.balance).toFixed(2),
       ])
     }
-    rows.push(["", "", "Totals", totalDebits.toFixed(2), totalCredits.toFixed(2), closing.toFixed(2)])
+    rows.push(["", "", "", "Totals", totalDebits.toFixed(2), totalCredits.toFixed(2), closing.toFixed(2)])
     rows.push(["Total Outstanding (KES)", closing.toFixed(2)])
     rows.push([])
 
@@ -406,18 +407,19 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
         ["Statement date", statementDate],
         ["Total outstanding", `KES ${closing.toLocaleString(undefined, { minimumFractionDigits: 2 })}`],
       ],
-      headers: ["S/No", "Date", "Reference", "Description", "Debit", "Credit", "Balance"],
-      moneyColumns: [4, 5, 6],
+      headers: ["S/No", "Date", "Cheque Received", "Reference", "Description", "Debit", "Credit", "Balance"],
+      moneyColumns: [5, 6, 7],
       rows: transactions.map((t, i) => [
         i + 1,
         formatDate(t.date),
+        t.received_date ? formatDate(t.received_date) : "",
         t.reference,
         t.description,
         t.debit ? toNumber(t.debit) : null,
         t.credit ? toNumber(t.credit) : null,
         toNumber(t.balance),
       ]),
-      footer: [["", "", "", "Totals", totalDebits, totalCredits, closing]],
+      footer: [["", "", "", "", "Totals", totalDebits, totalCredits, closing]],
     }, company)
   }
 
@@ -601,6 +603,7 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
                 <thead>
                   <tr>
                     <th className={`${TH} w-24`}>Date</th>
+                    <th className={`${TH} w-24`}>Cheque Received</th>
                     <th className={`${TH} w-32`}>Reference</th>
                     <th className={TH}>Description</th>
                     <th className={`${TH} text-right w-28`}>Debit (KES)</th>
@@ -614,6 +617,7 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
                     return (
                       <tr key={i} className={t.type === "opening" ? "bg-gray-50" : ""}>
                         <td className={TD}>{formatDate(t.date)}</td>
+                        <td className={TD}>{t.received_date ? formatDate(t.received_date) : ""}</td>
                         <td className={TD}>{t.reference}</td>
                         <td className={TD}>{t.description}</td>
                         <td className={`${TD} text-right`}>{t.debit ? formatAmount(t.debit) : "—"}</td>
@@ -625,7 +629,7 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
                 </tbody>
                 <tfoot>
                   <tr className="font-semibold">
-                    <td colSpan={3} className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">Period Totals</td>
+                    <td colSpan={4} className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">Period Totals</td>
                     <td className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">{formatAmount(totalDebits)}</td>
                     <td className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">{formatAmount(totalCredits)}</td>
                     <td className="px-2 py-2 print:px-1 print:py-1 border-t-2 border-gray-800 print:whitespace-nowrap text-right">{formatAmount(closing)}</td>
@@ -635,6 +639,11 @@ export default function CustomerStatementPage({ params }: { params: Promise<{ id
             </div>
             {transactions.length <= 1 && (
               <p className="text-xs text-gray-500 italic mt-2">No transactions recorded in this period.</p>
+            )}
+            {transactions.some((t) => t.received_date) && (
+              <p className="text-xs print:text-[9px] text-gray-500 italic mt-2 print:mt-1">
+                A cheque is credited on its maturity date (Date); Cheque Received is the day it was collected from you.
+              </p>
             )}
             <p className="mt-4 print:mt-1 text-base print:text-[11px] font-bold">Total Outstanding: KES {formatAmount(closing)}</p>
           </section>

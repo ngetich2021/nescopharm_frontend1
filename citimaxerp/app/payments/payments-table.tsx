@@ -57,9 +57,12 @@ export function receiptInvoices(payment: Payment): string {
   return orderRef(payment.order as any) || (payment.status?.toLowerCase() === "completed" ? "On account" : "N/A")
 }
 
-// The day a receipt counts on: its payment date, or the day it was entered when it has none.
+// The day a receipt counts on: when the money was collected. A cleared cheque's payment is dated
+// on its maturity, so it counts on the day the cheque came in instead - a PD cheque is counted
+// once, in the month it was received, never again in the month it matures. Otherwise its payment
+// date, or the day it was entered when it has none.
 export function receiptDate(payment: Payment): string {
-  return payment.payment_date || payment.created_at
+  return payment.cheque_received_date || payment.payment_date || payment.created_at
 }
 
 function getPaymentCustomerDisplayName(payment: Payment) {
@@ -474,7 +477,7 @@ export function PaymentsTable() {
                     <TableCell className="max-w-[220px]">{receiptInvoices(payment)}</TableCell>
                     <TableCell>{formatCurrency(payment.amount_paid || "0")}</TableCell>
                     <TableCell>{paymentMethodLabel(payment.payment_method)}</TableCell>
-                    <TableCell>{payment.payment_date ? displayDate(new Date(payment.payment_date)) : displayDate(new Date(payment.created_at))}</TableCell>
+                    <TableCell>{displayDate(new Date(receiptDate(payment)))}</TableCell>
                     <TableCell>
                       <Badge className={getStatusBadgeClass(payment.status)}>{payment.status}</Badge>
                     </TableCell>

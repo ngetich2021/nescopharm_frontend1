@@ -33,6 +33,9 @@ export interface Payment {
   status: string;
   created_at: string;
   payment_date: string | null;
+  /** A cleared cheque's receipt: the day the cheque was collected (payment_date is its maturity). */
+  cheque_received_date?: string | null;
+  cheque_maturity_date?: string | null;
   customer_id?: string; // Made optional since not all payments may have customer_id
   company_id: string;
   order?: PaymentOrder | null; // Made optional since order might not exist

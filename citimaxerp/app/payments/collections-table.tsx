@@ -24,6 +24,8 @@ import { receiptDate, receiptInvoices } from "./payments-table"
 // cheques that have matured and cleared) plus received cheques still in hand (pending - not yet
 // matured or not yet cleared). An approved cheque already shows as its receipt, so only pending
 // cheques are added; bounced and cancelled cheques, and failed or pending receipts, are left out.
+// Everything counts on the day it was collected (a cheque: the day it was received, whether it has
+// matured or not), so a month's collections never change once a PD cheque clears later.
 
 type Kind = "receipt" | "cheque"
 
@@ -52,8 +54,10 @@ function receiptRow(p: Payment): CollectionRow {
     customer: customerName(p.customer),
     invoices: receiptInvoices(p),
     method: paymentMethodLabel(p.payment_method),
+    // Collected date: a cleared cheque counts on the day it came in, not its maturity, so it is
+    // counted once, in the same month it showed as a cheque in hand.
     date: receiptDate(p),
-    maturity: "",
+    maturity: p.cheque_maturity_date || "",
     amount: parseFloat(p.amount_paid) || 0,
     status: "Received",
   }

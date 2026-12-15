@@ -61,6 +61,8 @@ export interface StatementTransaction {
   debit: number | null
   credit: number | null
   balance: number
+  /** For a cheque payment (dated on its maturity): the day the cheque was collected. */
+  received_date?: string | null
 }
 
 export interface StatementOrder {

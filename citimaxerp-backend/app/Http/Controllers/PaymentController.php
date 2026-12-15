@@ -48,6 +48,25 @@ class PaymentController extends Controller
      * @return \Illuminate\Http\JsonResponse
      */
     /**
+     * A cleared cheque's receipt is dated on its maturity; cheque_received_date is the day the
+     * cheque was collected from the customer, which is the day collections count it on (so a
+     * PD cheque counts once, in the month it came in). One query for the whole list.
+     */
+    protected function attachChequeDates($payments): void
+    {
+        $cheques = \App\Models\Cheque::whereIn('payment_id', $payments->pluck('id'))
+            ->where('direction', 'received')
+            ->get(['payment_id', 'issue_date', 'maturity_date'])
+            ->keyBy('payment_id');
+
+        foreach ($payments as $payment) {
+            $c = $cheques->get($payment->id);
+            $payment->setAttribute('cheque_received_date', $c?->issue_date?->toDateString());
+            $payment->setAttribute('cheque_maturity_date', $c?->maturity_date?->toDateString());
+        }
+    }
+
+    /**
      * Every invoice a receipt paid, oldest first: invoice_numbers (["NSK/0412", "NSK/0420"]) and
      * invoice_lines with the amount on each. Most receipts carry no order - they are spread over
      * the customer's invoices by allocation - so the order's invoice alone shows nothing for them.
@@ -136,6 +155,7 @@ class PaymentController extends Controller
 
             $payments = $query->get();
             $this->attachInvoiceNumbers($payments);
+            $this->attachChequeDates($payments);
 
             return response()->json([
                 'status' => 'success',

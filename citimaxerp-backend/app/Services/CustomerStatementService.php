@@ -74,6 +74,12 @@ class CustomerStatementService
             ->whereBetween('payment_date', [$from, $to])
             ->orderBy('payment_date')
             ->get(['id', 'invoice_id', 'transaction_id', 'payment_date', 'amount_paid', 'payment_method']);
+        // A cheque's payment is dated on its maturity, when it cleared; the day it was collected
+        // from the customer is kept alongside, so the statement shows both.
+        $chequeReceivedOn = Cheque::whereIn('payment_id', $payments->pluck('id'))
+            ->whereNotNull('issue_date')
+            ->get(['payment_id', 'issue_date'])
+            ->mapWithKeys(fn ($c) => [$c->payment_id => $c->issue_date->toDateString()]);
 
         $creditNotes = CreditNote::where('customer_id', $customerId)
             ->whereIn('status', ['issued', 'applied', 'refunded'])
@@ -149,7 +155,7 @@ class CustomerStatementService
 
         $openingBalance = $closingBalance - $invoicesTotal + $paymentsTotal + $creditNotesTotal - $refundsTotal - $bouncesTotal;
 
-        $transactions = $this->buildTransactions($from, $openingBalance, $invoices, $payments, $creditNotes, $periodRefunds, $periodBounces, $bounced, $periodReceipts);
+        $transactions = $this->buildTransactions($from, $openingBalance, $invoices, $payments, $creditNotes, $periodRefunds, $periodBounces, $bounced, $periodReceipts, $chequeReceivedOn);
         $account = $customer->account ?? CustomerAccount::where('customer_id', $customerId)->latest()->first();
         $ageing = $this->buildAgeing($customerId, $to, $closingBalance, (int) $account?->credit_days ?: 30);
 
@@ -267,6 +273,7 @@ class CustomerStatementService
                     'description' => 'Cheque bounced - ' . $c->cheque_number,
                     'receipt_date' => $paid ? null : ($c->maturity_date ?? $c->issue_date ?? $c->created_at)->toDateString(),
                     'receipt_amount' => $paid ? 0.0 : round((float) $c->amount, 2),
+                    'received_date' => $c->issue_date?->toDateString(),
                 ];
             })
             ->values();
@@ -277,8 +284,9 @@ class CustomerStatementService
      * credit note and payment (credit) with a running balance. A bounced
      * cheque is followed straight away by its bounced cheque charges.
      */
-    private function buildTransactions(Carbon $from, float $openingBalance, $invoices, $payments, $creditNotes, $refunds, $bounces, $allBounces, $chequeReceipts): array
+    private function buildTransactions(Carbon $from, float $openingBalance, $invoices, $payments, $creditNotes, $refunds, $bounces, $allBounces, $chequeReceipts, $chequeReceivedOn = null): array
     {
+        $chequeReceivedOn = collect($chequeReceivedOn);
         $entries = collect();
         // Bounced cheques and their charges sort last on their date, each charge right after its cheque.
         $chargeOf = $allBounces->filter(fn ($b) => $b['charge_invoice_id'])->pluck('cheque_id', 'charge_invoice_id');
@@ -356,6 +364,7 @@ class CustomerStatementService
                 'description' => $description,
                 'debit' => 0.0,
                 'credit' => (float) $p->amount_paid,
+                'received_date' => $chequeReceivedOn[$p->id] ?? null,
             ]);
         }
 
@@ -368,6 +377,7 @@ class CustomerStatementService
                 'description' => 'Payment - Cheque - bounced',
                 'debit' => 0.0,
                 'credit' => $b['receipt_amount'],
+                'received_date' => $b['received_date'] ?? null,
             ]);
         }
 
@@ -382,7 +392,7 @@ class CustomerStatementService
             'balance' => round($balance, 2),
         ]];
 
-        $entries = $entries->map(fn ($e) => $e + ['group' => '', 'sub' => 0]);
+        $entries = $entries->map(fn ($e) => $e + ['group' => '', 'sub' => 0, 'received_date' => null]);
         foreach ($entries->sortBy([['date', 'asc'], ['order', 'asc'], ['group', 'asc'], ['sub', 'asc']]) as $e) {
             $balance += $e['debit'] - $e['credit'];
             unset($e['order'], $e['group'], $e['sub']);
