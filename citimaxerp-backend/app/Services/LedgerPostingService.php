@@ -493,6 +493,8 @@ class LedgerPostingService
     /**
      * Delivery invoice: what the company owes the transporter. DR the Transport expense account
      * (Miscellaneous Expense if the chart has none) / CR Payables. Paying it is a supplier payment.
+     * One paid from Petty Cash (expense_id) posts nothing: its expense carries the cost (DR Transport /
+     * CR Petty Cash), so the delivery is counted once.
      */
     public function syncDeliveryInvoice(\App\Models\DeliveryInvoice $invoice, bool $deleted = false): ?JournalEntry
     {
@@ -500,12 +502,10 @@ class LedgerPostingService
         $desired = null;
         $amount = $this->money($invoice->total_amount);
 
-        if (!$deleted && $settings && $amount > 0 && $invoice->status !== 'cancelled') {
+        if (!$deleted && $settings && $amount > 0 && $invoice->status !== 'cancelled' && !$invoice->expense_id) {
             $ref = $invoice->invoice_number;
             $transporter = $invoice->transporter_name ?: 'transporter';
-            $transportAccount = ChartOfAccount::where('company_id', $invoice->company_id)
-                ->where('account_type', 'expense')->where('is_active', true)
-                ->where('account_name', 'ilike', 'transport%')->orderBy('account_code')->value('id');
+            $transportAccount = \App\Models\DeliveryInvoice::transportAccountId($invoice->company_id);
             $desired = [
                 'date' => $invoice->invoice_date ?? $invoice->created_at,
                 'prefix' => 'DLV',

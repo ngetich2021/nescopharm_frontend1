@@ -184,7 +184,8 @@ class SupplierController extends Controller
             ->leftJoin('orders as o', 'o.id', '=', 'od.order_id')
             ->leftJoin('customers as c', 'c.id', '=', 'o.customer_id')
             ->where('d.supplier_id', $supplier->id)->where('d.status', '!=', 'cancelled')
-            ->select('d.invoice_number', 'd.transporter_invoice_number', 'd.invoice_date', 'd.created_at', 'd.zone',
+            ->leftJoin('expenses as x', 'x.id', '=', 'd.expense_id')
+            ->select('d.invoice_number', 'd.transporter_invoice_number', 'd.invoice_date', 'd.created_at', 'd.zone', 'd.expense_id', 'x.expense_date', 'x.expense_number',
                 'd.number_of_cartons', 'd.total_amount', 'd.order_reference', 'o.order_number', DB::raw("coalesce(nullif(trim(c.business_name), ''), c.name) as customer_name"),
                 DB::raw('(SELECT i.file_number FROM invoices i WHERE i.order_id = o.id ORDER BY i.created_at LIMIT 1) as invoice_file_number'))
             ->get();
@@ -203,6 +204,17 @@ class SupplierController extends Controller
                 'billed' => round((float) $d->total_amount, 2),
                 'paid' => 0.0,
             ]);
+            // Paid from Petty Cash (an expense), not by a supplier payment: shown paid here too.
+            if ($d->expense_id) {
+                $entries->push([
+                    'date' => substr((string) ($d->expense_date ?? $d->invoice_date ?? $d->created_at), 0, 10),
+                    'type' => 'payment',
+                    'reference' => $d->expense_number ? preg_replace('/^(EXP)-[\w-]+-(\d{4})$/', '$1-$2', $d->expense_number) : $d->invoice_number,
+                    'description' => "Paid from Petty Cash - {$d->invoice_number}",
+                    'billed' => 0.0,
+                    'paid' => round((float) $d->total_amount, 2),
+                ]);
+            }
         }
 
         $covered = $bills->map(fn ($b) => json_decode($b->metadata ?? '{}', true)['receipt_id'] ?? null)->filter()->all();

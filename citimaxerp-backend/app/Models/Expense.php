@@ -71,6 +71,16 @@ class Expense extends Model
             }
         });
 
+        // A delivery invoice paid by this expense is unpaid again when the expense is deleted or rejected.
+        static::deleted(function (Expense $expense) {
+            DeliveryInvoice::where('expense_id', $expense->id)->get()->each->unlinkExpense();
+        });
+        static::saved(function (Expense $expense) {
+            if ($expense->wasChanged('status') && $expense->status === 'rejected') {
+                DeliveryInvoice::where('expense_id', $expense->id)->get()->each->unlinkExpense();
+            }
+        });
+
         static::saved(function (Expense $expense) {
             if (!($expense->wasRecentlyCreated || $expense->wasChanged('status'))) {
                 return;

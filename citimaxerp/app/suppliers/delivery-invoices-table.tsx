@@ -33,7 +33,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Loader2, Wallet, Eye, MoreHorizontal, FileText, Download, Search, ArrowUp, ArrowDown, Pencil, Trash2 } from "lucide-react";
+import { Loader2, Wallet, Eye, MoreHorizontal, FileText, Download, Search, ArrowUp, ArrowDown, Pencil, Trash2, Link2, Unlink } from "lucide-react";
 import { Textarea } from "@/components/ui/textarea";
 import {
   DropdownMenu,
@@ -48,7 +48,7 @@ import { useRouter } from "next/navigation";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/auth-context";
 import { hasPermission } from "@/lib/rbac";
-import { DeliveryInvoice, getDeliveryInvoices, payDeliveryInvoice, updateDeliveryInvoice, deleteDeliveryInvoice, DeliveryInvoicesResponse } from "@/lib/delivery-invoices";
+import { DeliveryInvoice, getDeliveryInvoices, payDeliveryInvoice, updateDeliveryInvoice, deleteDeliveryInvoice, DeliveryInvoicesResponse, ExpenseMatch, getExpenseMatches, linkDeliveryInvoiceExpense, unlinkDeliveryInvoiceExpense } from "@/lib/delivery-invoices";
 import { exportTable, type ExportFormat } from "@/lib/table-export";
 import { ExportMenu, ExportSubMenu, useTableExport } from "@/components/export-menu";
 import { DeliveryInvoicesImport, TransporterStatement } from "./delivery-invoices-excel";
@@ -164,6 +164,64 @@ export function DeliveryInvoicesTable() {
     }
   };
 
+  // Paid from Petty Cash and already on the Expenses page: pick that expense as the invoice's payment.
+  const [linking, setLinking] = useState<DeliveryInvoice | null>(null);
+  const [matches, setMatches] = useState<{ nsk: string | null; amount: number; expenses: ExpenseMatch[] }>({ nsk: null, amount: 0, expenses: [] });
+  const [matchSearch, setMatchSearch] = useState("");
+  const [matchLoading, setMatchLoading] = useState(false);
+  const [chosenExpense, setChosenExpense] = useState("");
+  const loadMatches = async (invoice: DeliveryInvoice, searchText = "") => {
+    setMatchLoading(true);
+    try {
+      const data = await getExpenseMatches(invoice.id, searchText.trim() || undefined);
+      setMatches(data);
+      // The best match is picked for you when it has the sale's NSK number or the same amount.
+      const best = data.expenses.find((e) => e.linked) ?? data.expenses[0];
+      setChosenExpense((prev) => prev || (best && (best.linked || best.score >= 50) ? best.id : ""));
+    } catch (error) {
+      toast({ title: "Could not load expenses", description: errorText(error, "Please try again."), variant: "destructive" });
+    } finally {
+      setMatchLoading(false);
+    }
+  };
+  const openLink = (invoice: DeliveryInvoice) => {
+    setLinking(invoice);
+    setMatchSearch("");
+    setChosenExpense("");
+    setMatches({ nsk: null, amount: 0, expenses: [] });
+    loadMatches(invoice);
+  };
+  const handleLink = async () => {
+    if (!linking) return;
+    if (!chosenExpense) {
+      toast({ title: "Choose the expense", description: "Tick the expense that paid this delivery.", variant: "destructive" });
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const message = await linkDeliveryInvoiceExpense(linking.id, chosenExpense);
+      toast({ title: "Linked", description: message });
+      setLinking(null);
+      loadInvoices();
+    } catch (error: any) {
+      toast({ title: "Could not link", description: errorText(error, "Please try again."), variant: "destructive" });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+  const handleUnlink = async (invoice: DeliveryInvoice) => {
+    setSubmitting(true);
+    try {
+      const message = await unlinkDeliveryInvoiceExpense(invoice.id);
+      toast({ title: "Unlinked", description: message });
+      loadInvoices();
+    } catch (error: any) {
+      toast({ title: "Could not unlink", description: errorText(error, "Please try again."), variant: "destructive" });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   useEffect(() => {
     setCurrentPage(1);
     loadInvoices();
@@ -238,7 +296,12 @@ export function DeliveryInvoicesTable() {
         bank_name: bankName || undefined,
         cheque_maturity_date: chequeMaturityDate || undefined,
       });
-      toast({ title: "Success", description: "Delivery invoice paid. The dispatch can now proceed." });
+      toast({
+        title: "Success",
+        description: paymentMethod === "cash"
+          ? "Paid from Petty Cash and recorded as a Transport expense (Expenses page)."
+          : "Delivery invoice paid. The dispatch can now proceed.",
+      });
       setPayingInvoice(null);
       loadInvoices();
     } catch (error: any) {
@@ -417,6 +480,9 @@ export function DeliveryInvoicesTable() {
                     <TableCell className="font-semibold">KES {Number(invoice.total_amount).toLocaleString()}</TableCell>
                     <TableCell>
                       <Badge className={STATUS_STYLES[invoice.status]}>{invoice.status}</Badge>
+                      {invoice.expense && (
+                        <div className="mt-1 whitespace-nowrap text-xs text-muted-foreground">Petty Cash · {invoice.expense.expense_number}</div>
+                      )}
                     </TableCell>
                     <TableCell className="text-right">
                       <DropdownMenu>
@@ -452,10 +518,36 @@ export function DeliveryInvoicesTable() {
                                 <Wallet className="mr-2 h-4 w-4" />
                                 Pay Invoice
                               </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => openLink(invoice)}>
+                                <Link2 className="mr-2 h-4 w-4" />
+                                Paid from Petty Cash (link expense)
+                              </DropdownMenuItem>
                               <DropdownMenuSeparator />
                               <DropdownMenuItem className="text-red-600 focus:text-red-600" onClick={() => setDeleting(invoice)}>
                                 <Trash2 className="mr-2 h-4 w-4" />
                                 Delete &amp; Re-dispatch
+                              </DropdownMenuItem>
+                            </>
+                          )}
+                          {canPay && invoice.status === "paid" && !invoice.expense_id && invoice.payment_method === "cash" && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem onClick={() => openLink(invoice)}>
+                                <Link2 className="mr-2 h-4 w-4" />
+                                Paid from Petty Cash (link expense)
+                              </DropdownMenuItem>
+                            </>
+                          )}
+                          {canPay && invoice.expense_id && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem onClick={() => openLink(invoice)}>
+                                <Link2 className="mr-2 h-4 w-4" />
+                                Change Petty Cash Expense
+                              </DropdownMenuItem>
+                              <DropdownMenuItem disabled={submitting} onClick={() => handleUnlink(invoice)}>
+                                <Unlink className="mr-2 h-4 w-4" />
+                                Unlink Petty Cash Expense
                               </DropdownMenuItem>
                             </>
                           )}
@@ -561,6 +653,15 @@ export function DeliveryInvoicesTable() {
                       <p className="text-muted-foreground">Payment Date</p>
                       <p className="font-medium">{viewingInvoice.payment_date ? displayDate(new Date(viewingInvoice.payment_date)) : "—"}</p>
                     </div>
+                    {viewingInvoice.expense && (
+                      <div className="col-span-2">
+                        <p className="text-muted-foreground">Paid from Petty Cash by expense</p>
+                        <p className="font-medium">
+                          {viewingInvoice.expense.expense_number} · {shortDate(viewingInvoice.expense.expense_date)} · KES {Number(viewingInvoice.expense.amount).toLocaleString()}
+                        </p>
+                        {viewingInvoice.expense.description && <p className="text-xs text-muted-foreground">{viewingInvoice.expense.description}</p>}
+                      </div>
+                    )}
                     {viewingInvoice.payment_reference && (
                       <div>
                         <p className="text-muted-foreground">Reference</p>
@@ -679,6 +780,95 @@ export function DeliveryInvoicesTable() {
         </DialogContent>
       </Dialog>
 
+      {/* Link a Petty Cash expense as the invoice's payment */}
+      <Dialog open={!!linking} onOpenChange={(open) => !open && setLinking(null)}>
+        <DialogContent className="sm:max-w-[920px]">
+          <DialogHeader>
+            <DialogTitle>Paid from Petty Cash - {linking?.invoice_number}</DialogTitle>
+            <DialogDescription>
+              {linking && `KES ${Number(linking.total_amount).toLocaleString()} to ${linking.transporter_name} for ${orderLabel(linking)} (${customerLabel(linking)}).`}{" "}
+              Pick the expense that paid this delivery. The invoice is marked paid by it and its own Transport entry comes out of the books,
+              so the delivery is counted once - as that expense.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3">
+            <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (linking) loadMatches(linking, matchSearch); }}>
+              <Input placeholder="Search all expenses: description, paid to, EXP number or amount" value={matchSearch}
+                onChange={(e) => setMatchSearch(e.target.value)} />
+              <Button type="submit" variant="outline"><Search className="mr-2 h-4 w-4" />Search</Button>
+            </form>
+            <p className="text-xs text-muted-foreground">
+              {matchSearch.trim()
+                ? "Search results"
+                : `Suggested: transport and delivery expenses within 45 days, best match first (looking for ${matches.nsk ? `${matches.nsk} and ` : ""}KES ${Number(matches.amount).toLocaleString()}).`}
+            </p>
+            <div className="max-h-[50vh] overflow-auto rounded border">
+              {matchLoading ? (
+                <div className="flex items-center justify-center py-10"><Loader2 className="h-5 w-5 animate-spin" /></div>
+              ) : matches.expenses.length === 0 ? (
+                <p className="py-10 text-center text-sm text-muted-foreground">No expense found. Search by the customer, the NSK number or the amount.</p>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="w-10"></TableHead>
+                      <TableHead>S/No</TableHead>
+                      <TableHead>Expense No.</TableHead>
+                      <TableHead>Date</TableHead>
+                      <TableHead>Paid To</TableHead>
+                      <TableHead>Description</TableHead>
+                      <TableHead className="text-right">Amount</TableHead>
+                      <TableHead>Match</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {matches.expenses.map((e, i) => (
+                      <TableRow key={e.id} className={`cursor-pointer ${chosenExpense === e.id ? "bg-primary/5" : ""}`} onClick={() => setChosenExpense(e.id)}>
+                        <TableCell>
+                          <input type="radio" name="expense" checked={chosenExpense === e.id} onChange={() => setChosenExpense(e.id)} aria-label={`Choose ${e.expense_number}`} />
+                        </TableCell>
+                        <TableCell className="text-sm text-muted-foreground">{i + 1}</TableCell>
+                        <TableCell className="whitespace-nowrap font-medium">{e.expense_number}</TableCell>
+                        <TableCell className="whitespace-nowrap">{shortDate(e.expense_date)}</TableCell>
+                        <TableCell>{e.vendor_name || "—"}</TableCell>
+                        <TableCell className="min-w-[220px] text-sm">
+                          {e.description || "—"}
+                          {e.account && <div className="text-xs text-muted-foreground">{e.account} · {e.payment_method === "cash" ? "Petty Cash" : e.payment_method}</div>}
+                        </TableCell>
+                        <TableCell className={`whitespace-nowrap text-right font-semibold ${e.amount_match ? "" : "text-amber-700"}`}>KES {Number(e.amount).toLocaleString()}</TableCell>
+                        <TableCell className="whitespace-nowrap">
+                          <div className="flex flex-wrap gap-1">
+                            {e.linked && <Badge className="bg-blue-100 text-blue-800">Linked now</Badge>}
+                            {e.nsk_match && <Badge className="bg-green-100 text-green-800">Same NSK</Badge>}
+                            {e.amount_match && <Badge className="bg-green-100 text-green-800">Same amount</Badge>}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </div>
+            {(() => {
+              const chosen = matches.expenses.find((e) => e.id === chosenExpense);
+              return chosen && linking && !chosen.amount_match ? (
+                <p className="text-xs text-amber-700">
+                  {chosen.expense_number} is KES {Number(chosen.amount).toLocaleString()} and the invoice KES {Number(linking.total_amount).toLocaleString()}.
+                  The books keep the expense amount (what was paid). Correct the invoice with Edit Amount / Details if it should match.
+                </p>
+              ) : null;
+            })()}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setLinking(null)}>Cancel</Button>
+            <Button onClick={handleLink} disabled={submitting || !chosenExpense}>
+              {submitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              Mark Paid by This Expense
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* Pay Modal */}
       <Dialog open={!!payingInvoice} onOpenChange={(open) => !open && setPayingInvoice(null)}>
         <DialogContent className="sm:max-w-[420px]">
@@ -694,6 +884,12 @@ export function DeliveryInvoicesTable() {
               onMethodChange={setPaymentMethod}
               supplierName={payingInvoice?.transporter_name ?? null}
             />
+            {paymentMethod === "cash" && (
+              <p className="rounded bg-muted px-3 py-2 text-xs text-muted-foreground">
+                Recorded as a Transport expense paid from Petty Cash, so it shows on the Expenses page and in the Petty Cash book.
+                Already entered it as an expense? Cancel and use "Paid from Petty Cash (link expense)" instead, so it is not counted twice.
+              </p>
+            )}
             <div className="grid gap-2">
               <Label htmlFor="payment_reference">Payment Reference (optional)</Label>
               <Input

@@ -646,6 +646,10 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/delivery-invoices/{id}', [\App\Http\Controllers\DeliveryInvoiceController::class, 'show']);
     Route::put('/delivery-invoices/{id}', [\App\Http\Controllers\DeliveryInvoiceController::class, 'update']);
     Route::post('/delivery-invoices/{id}/pay',[\App\Http\Controllers\DeliveryInvoiceController::class, 'pay']);
+    // Paid from Petty Cash and already entered as an expense: link that expense as the payment.
+    Route::get('/delivery-invoices/{id}/expense-matches', [\App\Http\Controllers\DeliveryInvoiceController::class, 'expenseMatches']);
+    Route::post('/delivery-invoices/{id}/link-expense', [\App\Http\Controllers\DeliveryInvoiceController::class, 'linkExpense']);
+    Route::post('/delivery-invoices/{id}/unlink-expense', [\App\Http\Controllers\DeliveryInvoiceController::class, 'unlinkExpense']);
     Route::post('/delivery-invoices/{id}/cancel', [\App\Http\Controllers\DeliveryInvoiceController::class, 'cancel']);
     Route::delete('/delivery-invoices/{id}', [\App\Http\Controllers\DeliveryInvoiceController::class, 'destroy']);
 

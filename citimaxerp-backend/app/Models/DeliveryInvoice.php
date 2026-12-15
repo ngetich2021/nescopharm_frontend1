@@ -36,6 +36,7 @@ class DeliveryInvoice extends Model
         'invoice_date',
         'supplier_payment_id',
         'order_reference',
+        'expense_id', // the Petty Cash expense that paid it (then it posts nothing itself)
     ];
 
     protected $casts = [
@@ -86,6 +87,155 @@ class DeliveryInvoice extends Model
     public function supplierPayment()
     {
         return $this->belongsTo(SupplierPayment::class);
+    }
+
+    /** The Petty Cash expense that paid this delivery, if it was paid that way. */
+    public function expense()
+    {
+        return $this->belongsTo(Expense::class);
+    }
+
+    /** Tag on an expense this invoice made when paid from Petty Cash (removed with it on unlinking). */
+    public function expenseTag(): string
+    {
+        return "delivery_invoice:{$this->id}";
+    }
+
+    /** The company's Transport expense account (6400 on prod), the one delivery costs are charged to. */
+    public static function transportAccountId(string $companyId): ?string
+    {
+        return ChartOfAccount::where('company_id', $companyId)
+            ->where('account_type', 'expense')->where('is_active', true)
+            ->where('account_name', 'ilike', 'transport%')->orderBy('account_code')->value('id');
+    }
+
+    /**
+     * Why this expense can't be the payment for this invoice, or null when it can. The expense must be
+     * the company's, approved (so it is in the books), and not already paying another delivery invoice.
+     */
+    public function expenseLinkError(Expense $expense): ?string
+    {
+        if ($expense->company_id !== $this->company_id) {
+            return 'That expense is not in your company.';
+        }
+        if (!in_array($expense->status, ['approved', 'paid'], true)) {
+            return "Expense {$expense->expense_number} is {$expense->status}. Approve it first, then link it.";
+        }
+        $other = self::where('expense_id', $expense->id)->where('id', '!=', $this->id)->value('invoice_number');
+        if ($other) {
+            return "Expense {$expense->expense_number} already pays {$other}. Unlink it there first.";
+        }
+
+        return null;
+    }
+
+    /**
+     * Mark this invoice paid by a Petty Cash expense. The expense carries the cost (DR Transport / CR Petty
+     * Cash), so the invoice's own entry (DR Transport / CR Payables) is taken out of the books and the
+     * transporter is owed nothing for it. A cash payment recorded on it before (paying only this invoice)
+     * is cancelled, as the expense replaces it.
+     */
+    public function linkExpense(Expense $expense, ?string $userId): void
+    {
+        if ($this->supplier_payment_id) {
+            $payment = SupplierPayment::find($this->supplier_payment_id);
+            if ($payment && $payment->status !== 'cancelled') {
+                $payment->update(['status' => 'cancelled', 'notes' => trim(($payment->notes ? $payment->notes . "\n" : '')
+                    . "Replaced by Petty Cash expense {$expense->expense_number} on " . now()->format('d/m/Y') . '.')]);
+            }
+            SupplierPaymentAllocation::where('supplier_payment_id', $this->supplier_payment_id)
+                ->where('invoice_type', SupplierPaymentAllocation::DELIVERY_INVOICE)->where('invoice_id', $this->id)->delete();
+        }
+
+        $this->update([
+            'expense_id' => $expense->id,
+            'supplier_payment_id' => null,
+            'status' => 'paid',
+            'payment_method' => $expense->payment_method === 'cash' ? 'cash' : 'other',
+            'payment_reference' => "Petty Cash expense {$expense->expense_number}",
+            'payment_date' => $expense->expense_date,
+            'cheque_number' => null,
+            'bank_name' => null,
+            'cheque_maturity_date' => null,
+            'amount_paid' => $this->total_amount,
+            'paid_by' => $userId,
+        ]);
+        $this->syncLogisticPayment();
+    }
+
+    /**
+     * Pay from Petty Cash: record the delivery as an expense (charged to Transport, paid in cash, approved,
+     * so it is on the Expenses page and in the Petty Cash book) and link it as this invoice's payment.
+     */
+    public function payFromPettyCash(?string $userId, $date = null, ?string $reference = null): Expense
+    {
+        $order = $this->orderDispatch()->with(['order.invoice:id,order_id,invoice_number,file_number', 'order.customer'])->first()?->order;
+        $sale = $order?->invoice?->invoice_number ?: $order?->order_number; // NSK/0496
+        $customer = $order?->customer ? ($order->customer->business_name ?: $order->customer->name) : $this->order_reference;
+        $accountId = self::transportAccountId($this->company_id);
+
+        $expense = Expense::create([
+            'id' => (string) \Illuminate\Support\Str::uuid(),
+            'company_id' => $this->company_id,
+            'account_id' => $accountId,
+            'category_id' => $accountId ? Expense::categoryForAccount($this->company_id, $accountId) : null,
+            'vendor_name' => $this->transporter_name ?: 'Transporter',
+            'description' => trim("Delivery payment {$this->invoice_number}" . ($customer ? " to {$customer}" : '') . ($sale ? " {$sale}" : '')),
+            'amount' => round((float) $this->total_amount, 2),
+            'expense_date' => \Carbon\Carbon::parse($date ?? now())->toDateString(),
+            'payment_method' => 'cash',
+            'notes' => trim("Paid from Petty Cash for delivery invoice {$this->invoice_number}." . ($reference ? " Ref {$reference}." : '')),
+            'is_recurring' => false,
+            'tags' => ['delivery', $this->expenseTag()],
+            'status' => 'approved',
+            'created_by' => $userId,
+            'approved_by' => $userId,
+        ]);
+        $this->linkExpense($expense, $userId);
+
+        return $expense->fresh();
+    }
+
+    /**
+     * Undo the link: the invoice is unpaid again (owed to the transporter, back in the books). An expense
+     * this invoice made itself (Pay from Petty Cash) goes with it; one entered on the Expenses page stays.
+     */
+    public function unlinkExpense(): void
+    {
+        $expense = $this->expense_id ? Expense::find($this->expense_id) : null;
+        $this->update([
+            'expense_id' => null,
+            'status' => 'pending',
+            'payment_method' => null,
+            'payment_reference' => null,
+            'payment_date' => null,
+            'amount_paid' => 0,
+            'paid_by' => null,
+        ]);
+        if ($expense && in_array($this->expenseTag(), $expense->tags ?? [], true)) {
+            $expense->delete();
+        }
+        $this->syncLogisticPayment();
+    }
+
+    /** The logistics record follows the invoice's payment (Logistics page). */
+    private function syncLogisticPayment(): void
+    {
+        $logistic = Logistic::where('delivery_invoice_id', $this->id)->first();
+        if (!$logistic) {
+            return;
+        }
+        $paid = $this->status === 'paid';
+        $logistic->update([
+            'payment_status' => $paid ? 'paid' : 'unpaid',
+            'amount_paid' => $paid ? $this->total_amount : 0,
+            'payment_method' => $paid ? $this->payment_method : null,
+            'payment_reference' => $paid ? $this->payment_reference : null,
+            'payment_date' => $paid ? $this->payment_date : null,
+            'cheque_number' => null,
+            'bank_name' => null,
+            'cheque_maturity_date' => null,
+        ]);
     }
 
     protected static function booted(): void
@@ -235,6 +385,11 @@ class DeliveryInvoice extends Model
     /** Cancelling also cancels its payment, which takes both back out of the books. */
     public function cancel()
     {
+        // Paid by a Petty Cash expense: the delivery did not happen as billed, so the link goes (an expense
+        // this invoice made itself goes with it; one entered on the Expenses page stays for accounting).
+        if ($this->expense_id) {
+            $this->unlinkExpense();
+        }
         if ($this->supplier_payment_id) {
             SupplierPayment::whereKey($this->supplier_payment_id)->first()?->update(['status' => 'cancelled']);
         }

@@ -37,7 +37,8 @@ class DeliveryInvoiceController extends Controller
             return response()->json(['status' => 'failed', 'message' => 'Unauthorized to view delivery invoices.'], 403);
         }
 
-        $query = DeliveryInvoice::with(['orderDispatch.order.customer', 'orderDispatch.order.invoice:id,order_id,invoice_number,file_number', 'deliveryRate', 'createdBy', 'paidBy', 'logistic.deliveryPerson:id,full_name,phone_number'])
+        $query = DeliveryInvoice::with(['orderDispatch.order.customer', 'orderDispatch.order.invoice:id,order_id,invoice_number,file_number', 'deliveryRate', 'createdBy', 'paidBy', 'logistic.deliveryPerson:id,full_name,phone_number',
+                'expense:id,expense_number,expense_date,amount,description,vendor_name,payment_method,status'])
             ->where('company_id', $user->company_id);
 
         // Status filter
@@ -148,6 +149,7 @@ class DeliveryInvoiceController extends Controller
                 'deliveryRate',
                 'createdBy',
                 'paidBy',
+                'expense:id,expense_number,expense_date,amount,description,vendor_name,payment_method,status',
                 'company' => function ($query) {
                     $query->select('id', 'name', 'logo_url', 'letterhead_url', 'address', 'phone', 'email');
                 },
@@ -207,6 +209,19 @@ class DeliveryInvoiceController extends Controller
             }
         }
 
+        // Petty Cash: the delivery is recorded as a Transport expense paid in cash (Expenses page, Petty
+        // Cash book) and that expense is the invoice's payment - one cost in the books, not two.
+        if ($request->input('payment_method') === 'cash') {
+            $expense = \Illuminate\Support\Facades\DB::transaction(fn () => $invoice->payFromPettyCash(
+                $user->id, $request->input('payment_date'), $request->input('payment_reference')));
+
+            return response()->json([
+                'status' => 'success',
+                'message' => "{$invoice->invoice_number} paid from Petty Cash - recorded as expense {$expense->expense_number} (Transport).",
+                'delivery_invoice' => $invoice->fresh(['orderDispatch.order', 'deliveryRate', 'createdBy', 'paidBy', 'expense']),
+            ], 200);
+        }
+
         \Illuminate\Support\Facades\DB::transaction(function () use ($invoice, $user, $request) {
             // Also records the payment to the transporter (Payments page, statement, books).
             $invoice->recordPayment(
@@ -263,7 +278,9 @@ class DeliveryInvoiceController extends Controller
                 return null;
             }
             $billed = (float) DeliveryInvoice::where('supplier_id', $supplier->id)->where('status', '!=', 'cancelled')->sum('total_amount');
-            $paid = (float) \App\Models\SupplierPayment::where('supplier_id', $supplier->id)->where('status', 'completed')->sum('amount');
+            // Paid by supplier payments, plus the deliveries paid from Petty Cash (by an expense).
+            $paid = (float) \App\Models\SupplierPayment::where('supplier_id', $supplier->id)->where('status', 'completed')->sum('amount')
+                + (float) DeliveryInvoice::where('supplier_id', $supplier->id)->where('status', '!=', 'cancelled')->whereNotNull('expense_id')->sum('total_amount');
             return [
                 'supplier_id' => $supplier->id,
                 'name' => $supplier->name,
@@ -398,7 +415,15 @@ class DeliveryInvoiceController extends Controller
             }
             $invoice->save();
 
-            if ($amountChanged && $invoice->status === 'paid') {
+            if ($amountChanged && $invoice->expense_id) {
+                // Paid from Petty Cash: an expense this invoice made follows the new amount; one entered on
+                // the Expenses page is what was actually paid and is left for accounting to change there.
+                $expense = \App\Models\Expense::find($invoice->expense_id);
+                if ($expense && in_array($invoice->expenseTag(), $expense->tags ?? [], true)) {
+                    $expense->update(['amount' => $new]);
+                }
+                $invoice->update(['amount_paid' => $new]);
+            } elseif ($amountChanged && $invoice->status === 'paid') {
                 // The transporter's payment follows the new amount (Payments page, statement, books).
                 $invoice->recordPayment(
                     $invoice->paid_by,
@@ -443,6 +468,9 @@ class DeliveryInvoiceController extends Controller
         if (!$invoice) {
             return response()->json(['status' => 'failed', 'message' => 'Delivery invoice not found.'], 404);
         }
+        if ($invoice->expense_id) {
+            return response()->json(['status' => 'failed', 'message' => "{$invoice->invoice_number} is paid by a Petty Cash expense, so it cannot be deleted. Use Unlink Petty Cash Expense first."], 422);
+        }
         if ($invoice->status === 'paid' || $invoice->supplier_payment_id) {
             return response()->json(['status' => 'failed', 'message' => "{$invoice->invoice_number} is paid, so it cannot be deleted. Cancel or delete its payment on the transporter's Account Statement first."], 422);
         }
@@ -458,6 +486,152 @@ class DeliveryInvoiceController extends Controller
             'message' => $reopened
                 ? "{$number} deleted. {$reopened} is back on Dispatches with Dispatch Order, ready to be entered again."
                 : "{$number} deleted.",
+        ], 200);
+    }
+
+    /**
+     * Expenses that may be this invoice's payment, best first: a delivery already paid from Petty Cash and
+     * entered on the Expenses page ("Delivery payment to Trimurti NSK 0492"). Scored on the sale's NSK
+     * number in the description, the same amount, a date near the invoice's and the Transport account.
+     * Expenses already paying another delivery invoice are left out. ?search= looks through all of them.
+     */
+    public function expenseMatches(Request $request, $id)
+    {
+        $user = $request->user();
+        if (!$this->hasPermission($request, 'can_pay_delivery_invoices', $user->company_id)) {
+            return response()->json(['status' => 'failed', 'message' => 'Only accounting can link delivery invoices to expenses.'], 403);
+        }
+        $invoice = DeliveryInvoice::with('orderDispatch.order.invoice:id,order_id,invoice_number,file_number')
+            ->where('company_id', $user->company_id)->find($id);
+        if (!$invoice) {
+            return response()->json(['status' => 'failed', 'message' => 'Delivery invoice not found.'], 404);
+        }
+
+        // The sale's number (496 of NSK/0496): from its invoice, else what was typed as the transporter's invoice no.
+        $nsk = null;
+        foreach ([$invoice->orderDispatch?->order?->invoice?->file_number, $invoice->transporter_invoice_number] as $source) {
+            if (preg_match('/(\d{3,5})\s*$/', trim((string) $source), $m)) {
+                $nsk = ltrim($m[1], '0');
+                break;
+            }
+        }
+        $date = \Carbon\Carbon::parse($invoice->invoice_date ?? $invoice->created_at);
+        $amount = round((float) $invoice->total_amount, 2);
+        $transport = DeliveryInvoice::transportAccountId($invoice->company_id);
+        $taken = DeliveryInvoice::where('company_id', $invoice->company_id)->whereNotNull('expense_id')
+            ->where('id', '!=', $invoice->id)->pluck('expense_id');
+
+        $query = \App\Models\Expense::with('account:id,account_code,account_name')
+            ->where('company_id', $invoice->company_id)->whereIn('status', ['approved', 'paid'])
+            ->whereNotIn('id', $taken);
+        if ($request->filled('search')) {
+            $s = trim($request->input('search'));
+            $query->where(fn ($q) => $q->where('description', 'ilike', "%{$s}%")->orWhere('vendor_name', 'ilike', "%{$s}%")
+                ->orWhere('expense_number', 'ilike', "%{$s}%")->orWhereRaw('amount::text = ?', [$s]));
+        } else {
+            $query->where(fn ($q) => $q->where('account_id', $transport)
+                ->orWhere('description', 'ilike', '%deliver%')->orWhere('description', 'ilike', '%transport%'))
+                ->whereBetween('expense_date', [$date->copy()->subDays(45)->toDateString(), $date->copy()->addDays(45)->toDateString()]);
+        }
+
+        $rows = $query->orderByDesc('expense_date')->limit(300)->get()->map(function ($e) use ($nsk, $amount, $date, $transport, $invoice) {
+            $nskMatch = $nsk && preg_match('/(^|\D)0*' . preg_quote($nsk, '/') . '(\D|$)/', (string) $e->description);
+            $amountMatch = abs((float) $e->amount - $amount) < 0.01;
+            $days = abs($date->diffInDays(\Carbon\Carbon::parse($e->expense_date), false));
+            $score = ($nskMatch ? 50 : 0) + ($amountMatch ? 30 : 0) + ($days <= 14 ? 10 : 0) + ($e->account_id === $transport ? 10 : 0);
+            return [
+                'id' => $e->id,
+                'expense_number' => $e->expense_number,
+                'expense_date' => optional($e->expense_date)->format('Y-m-d') ?? (string) $e->expense_date,
+                'vendor_name' => $e->vendor_name,
+                'description' => $e->description,
+                'amount' => round((float) $e->amount, 2),
+                'payment_method' => $e->payment_method,
+                'account' => $e->account ? trim("{$e->account->account_code} {$e->account->account_name}") : null,
+                'linked' => $e->id === $invoice->expense_id,
+                'nsk_match' => (bool) $nskMatch,
+                'amount_match' => $amountMatch,
+                'score' => $score,
+                'days' => (int) round($days),
+            ];
+        })->sortBy([['score', 'desc'], ['days', 'asc']])->values()->take(40)->values();
+
+        return response()->json(['status' => 'success', 'data' => [
+            'nsk' => $nsk ? 'NSK/' . str_pad($nsk, 4, '0', STR_PAD_LEFT) : null,
+            'amount' => $amount,
+            'expenses' => $rows,
+        ]]);
+    }
+
+    /**
+     * Mark a delivery invoice paid by an expense already recorded (paid from Petty Cash and entered on the
+     * Expenses page). The expense carries the Transport cost; the invoice stops posting its own, so the
+     * delivery is counted once, and the transporter is owed nothing for it.
+     */
+    public function linkExpense(Request $request, $id)
+    {
+        $user = $request->user();
+        if (!$this->hasPermission($request, 'can_pay_delivery_invoices', $user->company_id)) {
+            return response()->json(['status' => 'failed', 'message' => 'Only accounting can link delivery invoices to expenses.'], 403);
+        }
+        $invoice = DeliveryInvoice::where('company_id', $user->company_id)->find($id);
+        if (!$invoice) {
+            return response()->json(['status' => 'failed', 'message' => 'Delivery invoice not found.'], 404);
+        }
+        if (!$request->filled('expense_id')) {
+            return response()->json(['status' => 'failed', 'message' => 'Choose the expense that paid this delivery.'], 422);
+        }
+        if ($invoice->status === 'cancelled') {
+            return response()->json(['status' => 'failed', 'message' => "{$invoice->invoice_number} is cancelled, so nothing is owed on it."], 422);
+        }
+        // A payment shared with other invoices (one cheque for many) can't be swapped for an expense here.
+        if ($invoice->supplier_payment_id && \App\Models\SupplierPaymentAllocation::where('supplier_payment_id', $invoice->supplier_payment_id)
+                ->where('invoice_id', '!=', $invoice->id)->exists()) {
+            $ref = \App\Models\SupplierPayment::whereKey($invoice->supplier_payment_id)->value('payment_number');
+            return response()->json(['status' => 'failed', 'message' => "{$invoice->invoice_number} is paid by {$ref}, which also pays other invoices. Change that payment on the Payments page first."], 422);
+        }
+        $expense = \App\Models\Expense::where('company_id', $user->company_id)->find($request->input('expense_id'));
+        if (!$expense) {
+            return response()->json(['status' => 'failed', 'message' => 'That expense was not found. Pick it again from the list.'], 422);
+        }
+        if ($error = $invoice->expenseLinkError($expense)) {
+            return response()->json(['status' => 'failed', 'message' => $error], 422);
+        }
+
+        \Illuminate\Support\Facades\DB::transaction(fn () => $invoice->linkExpense($expense, $user->id));
+
+        $diff = round((float) $expense->amount - (float) $invoice->total_amount, 2);
+        return response()->json([
+            'status' => 'success',
+            'message' => "{$invoice->invoice_number} marked paid from Petty Cash by expense {$expense->expense_number}."
+                . (abs($diff) >= 0.01 ? ' The expense is KES ' . number_format((float) $expense->amount, 2) . ' and the invoice KES '
+                    . number_format((float) $invoice->total_amount, 2) . ': the books keep the expense amount (what was paid).' : ''),
+            'delivery_invoice' => $invoice->fresh(['orderDispatch.order', 'deliveryRate', 'createdBy', 'paidBy', 'expense']),
+        ], 200);
+    }
+
+    /** Undo a Petty Cash link: the invoice is unpaid again and back in the books and on the transporter's account. */
+    public function unlinkExpense(Request $request, $id)
+    {
+        $user = $request->user();
+        if (!$this->hasPermission($request, 'can_pay_delivery_invoices', $user->company_id)) {
+            return response()->json(['status' => 'failed', 'message' => 'Only accounting can unlink delivery invoices from expenses.'], 403);
+        }
+        $invoice = DeliveryInvoice::where('company_id', $user->company_id)->find($id);
+        if (!$invoice) {
+            return response()->json(['status' => 'failed', 'message' => 'Delivery invoice not found.'], 404);
+        }
+        if (!$invoice->expense_id) {
+            return response()->json(['status' => 'failed', 'message' => "{$invoice->invoice_number} is not paid by a Petty Cash expense."], 422);
+        }
+
+        $number = \App\Models\Expense::whereKey($invoice->expense_id)->first()?->expense_number;
+        \Illuminate\Support\Facades\DB::transaction(fn () => $invoice->unlinkExpense());
+
+        return response()->json([
+            'status' => 'success',
+            'message' => "{$invoice->invoice_number} is unpaid again" . ($number ? " (no longer paid by {$number})" : '') . '.',
+            'delivery_invoice' => $invoice->fresh(),
         ], 200);
     }
 

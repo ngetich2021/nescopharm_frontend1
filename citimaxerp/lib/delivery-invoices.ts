@@ -24,6 +24,18 @@ export interface DeliveryInvoice {
   invoice_date?: string | null;
   order_reference?: string | null;
   supplier_id?: string | null;
+  // Paid from Petty Cash: the expense that paid it (the invoice then posts nothing itself).
+  expense_id?: string | null;
+  expense?: {
+    id: string;
+    expense_number: string;
+    expense_date: string;
+    amount: string | number;
+    description?: string | null;
+    vendor_name?: string | null;
+    payment_method?: string | null;
+    status?: string | null;
+  } | null;
   created_at: string;
   updated_at: string;
   // Laravel serializes eager-loaded relations in snake_case (matching the
@@ -188,6 +200,42 @@ export async function payDeliveryInvoice(
 ): Promise<DeliveryInvoice> {
   const response = await apiCall<{ delivery_invoice: DeliveryInvoice }>(`/delivery-invoices/${id}/pay`, "POST", data);
   return response.delivery_invoice;
+}
+
+/** An expense that may have paid a delivery invoice from Petty Cash, with how well it matches. */
+export interface ExpenseMatch {
+  id: string;
+  expense_number: string;
+  expense_date: string;
+  vendor_name: string | null;
+  description: string | null;
+  amount: number;
+  payment_method: string | null;
+  account: string | null;
+  linked: boolean;
+  nsk_match: boolean;
+  amount_match: boolean;
+  score: number;
+  days: number;
+}
+
+/** Expenses that may be this invoice's Petty Cash payment, best match first; search looks through all expenses. */
+export async function getExpenseMatches(id: string, search?: string): Promise<{ nsk: string | null; amount: number; expenses: ExpenseMatch[] }> {
+  const qs = search ? `?search=${encodeURIComponent(search)}` : "";
+  const response = await apiCall<{ data: { nsk: string | null; amount: number; expenses: ExpenseMatch[] } }>(`/delivery-invoices/${id}/expense-matches${qs}`, "GET");
+  return response.data ?? { nsk: null, amount: 0, expenses: [] };
+}
+
+/** Mark a delivery invoice paid from Petty Cash by an expense already recorded. Returns the server's message. */
+export async function linkDeliveryInvoiceExpense(id: string, expenseId: string): Promise<string> {
+  const response = await apiCall<{ message: string }>(`/delivery-invoices/${id}/link-expense`, "POST", { expense_id: expenseId });
+  return response?.message || "Linked.";
+}
+
+/** Undo the Petty Cash link: the invoice is unpaid again. Returns the server's message. */
+export async function unlinkDeliveryInvoiceExpense(id: string): Promise<string> {
+  const response = await apiCall<{ message: string }>(`/delivery-invoices/${id}/unlink-expense`, "POST");
+  return response?.message || "Unlinked.";
 }
 
 /** Delete an unpaid delivery invoice; its dispatch goes back to Dispatch Order to be entered again. Returns the server's message. */
