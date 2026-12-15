@@ -413,7 +413,7 @@ export function EmployeesPage() {
               />
               <p className="text-xs text-gray-500">
                 Any date is allowed. Leaving on the 1st of a month = not on that month&apos;s payroll;
-                a later date is paid for the days up to it.
+                a later date is paid for the days up to it. Their login is deactivated once the date arrives.
               </p>
             </div>
             <div className="space-y-1">

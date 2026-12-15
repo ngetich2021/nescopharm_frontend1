@@ -122,6 +122,15 @@ class Employee extends Model
                 $model->is_active = false;
             }
         });
+
+        // A terminated employee can no longer log in: once the leaving date has arrived their
+        // login is deactivated (Terminate button, Edit Employee, or the nightly job for a future date).
+        static::saved(function (Employee $model) {
+            if ($model->termination_date && $model->termination_date->lte(today())
+                && ($model->wasChanged('termination_date') || $model->wasChanged('is_active') || $model->wasRecentlyCreated)) {
+                $model->deactivateLogin();
+            }
+        });
     }
 
     public function createdBy()
@@ -154,6 +163,37 @@ class Employee extends Model
     public function user()
     {
         return $this->belongsTo(User::class, 'user_id');
+    }
+
+    /**
+     * The employee's login: the linked user, else the company user with the same email, else phone.
+     * Deactivates it and signs it out everywhere (revokes its tokens). Never the person doing it.
+     */
+    public function deactivateLogin(): ?User
+    {
+        $user = $this->user_id ? User::find($this->user_id) : null;
+        if (!$user && $this->email) {
+            $user = User::where('company_id', $this->company_id)
+                ->whereRaw('LOWER(email) = ?', [strtolower(trim($this->email))])
+                ->first();
+        }
+        // No link or email: the one company user with the same phone number (last 9 digits).
+        $digits = substr(preg_replace('/\D/', '', (string) $this->phone), -9);
+        if (!$user && strlen($digits) === 9) {
+            $matches = User::where('company_id', $this->company_id)
+                ->whereRaw("RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 9) = ?", [$digits])
+                ->get();
+            $user = $matches->count() === 1 ? $matches->first() : null;
+        }
+        if (!$user || $user->id === auth()->id()) {
+            return null;
+        }
+        if ($user->is_active) {
+            $user->forceFill(['is_active' => false])->save();
+        }
+        $user->tokens()->delete();
+
+        return $user;
     }
 
     public function leaveApprover()
