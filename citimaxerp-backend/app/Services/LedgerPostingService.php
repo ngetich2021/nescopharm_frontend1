@@ -291,8 +291,8 @@ class LedgerPostingService
             ];
         }
 
-        // The goods it put back return to Inventory at what they cost, off Cost of Sales - but only
-        // when the sale they came from carried a cost (an order that took its stock in this system).
+        // The goods it put back return to Inventory at what they cost, off Cost of Sales, when the
+        // sale they came from carried a cost (any order's sale).
         $costDesired = null;
         if ($issued && $settings->perpetual_inventory && $this->creditedSaleCarriesCost($note)) {
             $cost = $this->money(app(SaleCostService::class)->creditNoteCost($note));
@@ -321,7 +321,8 @@ class LedgerPostingService
     {
         $orderId = $note->invoice_id ? Invoice::whereKey($note->invoice_id)->value('order_id') : null;
 
-        return $orderId && Order::withTrashed()->whereKey($orderId)->where('is_historical', false)->exists();
+        // Every sale from an order carries cost now, past sales included (16/12/2026).
+        return $orderId && Order::whereKey($orderId)->where('status', '!=', 'cancelled')->exists();
     }
 
     /**
@@ -330,16 +331,20 @@ class LedgerPostingService
      * DR Cost of Goods Sold / CR Inventory - at what the batches it took cost (SaleCostService, the
      * same costing as Reports > Profit). Dated on the sale date, so the cost sits in the same month
      * as the invoice. Cash and counter sales, which never get a dispatch, are costed too.
-     * Past sales (is_historical) never took stock in this system and carry no cost here.
+     * Past sales (is_historical) never took stock here, but what they sold was bought into
+     * Inventory, so they are costed from their invoice lines on the sale date as well - any
+     * Income Statement range then carries its own cost.
      */
     public function syncOrderCost(Order $order, bool $deleted = false): ?JournalEntry
     {
         $settings = $this->settings($order->company_id);
         $desired = null;
 
-        $tookStock = $order->stock_deducted_at && !$order->is_historical && $order->status !== 'cancelled' && !$order->trashed();
-        if (!$deleted && $tookStock && $settings && $settings->perpetual_inventory) {
-            $cost = $this->money(app(SaleCostService::class)->orderCost($order));
+        $live = $order->status !== 'cancelled' && !$order->trashed();
+        $isSale = $order->is_historical || $order->stock_deducted_at;
+        if (!$deleted && $live && $isSale && $settings && $settings->perpetual_inventory) {
+            $costs = app(SaleCostService::class);
+            $cost = $this->money($order->is_historical ? $costs->invoicedCost($order) : $costs->orderCost($order));
             if ($cost > 0) {
                 $ref = Invoice::where('order_id', $order->id)->orderBy('created_at')->get(['invoice_number', 'file_number'])
                     ->map(fn ($i) => Invoice::printedNumber($i->invoice_number, $i->file_number))->first() ?: $order->order_number;
