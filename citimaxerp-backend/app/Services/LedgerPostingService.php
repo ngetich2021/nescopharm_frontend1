@@ -67,6 +67,7 @@ class LedgerPostingService
             $model instanceof Expense => [$this->syncExpense($model, $deleted)],
             $model instanceof ProductReceipt => [$this->syncProductReceipt($model, $deleted)],
             $model instanceof OrderDispatch => [$this->syncDispatch($model, $deleted)],
+            $model instanceof Order => [$this->syncOrderCost($model, $deleted)],
             $model instanceof CreditNote => $this->syncCreditNote($model, $deleted),
             $model instanceof SupplierPayment => [$this->syncSupplierPayment($model, $deleted)],
             $model instanceof AccountsPayable => [$this->syncSupplierBill($model, $deleted)],
@@ -290,51 +291,91 @@ class LedgerPostingService
             ];
         }
 
-        return [
-            $this->syncEntry($note, 'credit_note', $desired),
-            $this->syncEntry($note, 'credit_note_refund', $refundDesired),
-        ];
-    }
-
-    /**
-     * Cost of goods sold when stock leaves on a dispatch: DR COGS / CR Inventory.
-     */
-    public function syncDispatch(OrderDispatch $dispatch, bool $deleted = false): ?JournalEntry
-    {
-        $settings = $this->settings($dispatch->company_id);
-        $desired = null;
-
-        // A historical (migrated) sale's stock is already out of the opening balances, so
-        // booking its cost again would take it out of Inventory twice. Likewise any past
-        // (pre-go-live) sale whose stock never left in this system: cost follows the stock.
-        $order = Order::whereKey($dispatch->order_id)->first(['id', 'is_historical', 'order_date', 'stock_deducted_at']);
-        $historical = !$order || $order->is_historical;
-
-        if (!$deleted && !$historical && $settings && $settings->perpetual_inventory) {
-            $shippedStatuses = $settings->cogs_recognition === 'on_delivery' ? ['delivered'] : ['in_transit', 'delivered'];
-            if (in_array($dispatch->status, $shippedStatuses, true)) {
-                $cost = $this->money(
-                    OrderDispatchItem::where('order_dispatch_id', $dispatch->id)
-                        ->join('products', 'products.id', '=', 'order_dispatch_items.product_id')
-                        ->sum(DB::raw('COALESCE(order_dispatch_items.base_quantity, order_dispatch_items.quantity) * COALESCE(products.unit_cost, 0)'))
-                );
-                if ($cost > 0) {
-                    $ref = $dispatch->dispatch_number ?: substr($dispatch->id, 0, 8);
-                    $desired = [
-                        'date' => $dispatch->actual_delivery_date ?? $dispatch->dispatch_date ?? $dispatch->updated_at,
-                        'prefix' => 'COGS',
-                        'reference' => $ref,
-                        'description' => "Cost of goods dispatched {$ref}",
-                        'lines' => [
-                            ['key' => 'cogs', 'debit' => $cost, 'description' => "COGS - dispatch {$ref}"],
-                            ['key' => 'inventory', 'credit' => $cost, 'description' => "Stock out - dispatch {$ref}"],
-                        ],
-                    ];
-                }
+        // The goods it put back return to Inventory at what they cost, off Cost of Sales - but only
+        // when the sale they came from carried a cost (an order that took its stock in this system).
+        $costDesired = null;
+        if ($issued && $settings->perpetual_inventory && $this->creditedSaleCarriesCost($note)) {
+            $cost = $this->money(app(SaleCostService::class)->creditNoteCost($note));
+            if ($cost > 0) {
+                $costDesired = [
+                    'date' => $note->credit_note_date ?? $note->issued_at ?? $note->created_at,
+                    'prefix' => 'COGS',
+                    'reference' => $note->credit_note_number,
+                    'description' => "Cost of goods returned {$note->credit_note_number}",
+                    'lines' => [
+                        ['key' => 'inventory', 'debit' => $cost, 'description' => "Stock back - {$note->credit_note_number}"],
+                        ['key' => 'cogs', 'credit' => $cost, 'description' => "Cost of goods returned - {$note->credit_note_number}"],
+                    ],
+                ];
             }
         }
 
-        return $this->syncEntry($dispatch, 'cogs', $desired);
+        return [
+            $this->syncEntry($note, 'credit_note', $desired),
+            $this->syncEntry($note, 'credit_note_refund', $refundDesired),
+            $this->syncEntry($note, 'credit_note_cost', $costDesired),
+        ];
+    }
+
+    protected function creditedSaleCarriesCost(CreditNote $note): bool
+    {
+        $orderId = $note->invoice_id ? Invoice::whereKey($note->invoice_id)->value('order_id') : null;
+
+        return $orderId && Order::withTrashed()->whereKey($orderId)->where('is_historical', false)->exists();
+    }
+
+    /**
+     * Cost of goods sold follows the stock (16/12/2026): an order takes its stock when a dispatch is
+     * raised or a receipt is recorded (OrderStockService), and at that point its cost moves
+     * DR Cost of Goods Sold / CR Inventory - at what the batches it took cost (SaleCostService, the
+     * same costing as Reports > Profit). Dated on the sale date, so the cost sits in the same month
+     * as the invoice. Cash and counter sales, which never get a dispatch, are costed too.
+     * Past sales (is_historical) never took stock in this system and carry no cost here.
+     */
+    public function syncOrderCost(Order $order, bool $deleted = false): ?JournalEntry
+    {
+        $settings = $this->settings($order->company_id);
+        $desired = null;
+
+        $tookStock = $order->stock_deducted_at && !$order->is_historical && $order->status !== 'cancelled' && !$order->trashed();
+        if (!$deleted && $tookStock && $settings && $settings->perpetual_inventory) {
+            $cost = $this->money(app(SaleCostService::class)->orderCost($order));
+            if ($cost > 0) {
+                $ref = Invoice::where('order_id', $order->id)->orderBy('created_at')->get(['invoice_number', 'file_number'])
+                    ->map(fn ($i) => Invoice::printedNumber($i->invoice_number, $i->file_number))->first() ?: $order->order_number;
+                $desired = [
+                    'date' => $order->order_date ?? $order->stock_deducted_at,
+                    'prefix' => 'COGS',
+                    'reference' => $ref,
+                    'description' => "Cost of goods sold {$ref}",
+                    'lines' => [
+                        ['key' => 'cogs', 'debit' => $cost, 'description' => "Cost of goods sold - {$ref}"],
+                        ['key' => 'inventory', 'credit' => $cost, 'description' => "Stock out - {$ref}"],
+                    ],
+                ];
+            }
+        }
+
+        return $this->syncEntry($order, 'cogs', $desired);
+    }
+
+    /**
+     * Dispatches no longer carry cost: it moved to the order (syncOrderCost), which also covers
+     * sales that never get a dispatch. Any cost entry a dispatch still holds is withdrawn as a
+     * correction on its own date, so no month shows it twice.
+     */
+    public function syncDispatch(OrderDispatch $dispatch, bool $deleted = false): ?JournalEntry
+    {
+        $existing = $this->activeEntries($dispatch, 'cogs');
+        if ($existing->isEmpty()) {
+            $this->outcomes[] = 'nothing';
+            return null;
+        }
+
+        return $this->syncEntry($dispatch, 'cogs', null, [
+            'reason' => 'Source document changed',
+            'date' => Carbon::parse($existing->first()->entry_date)->toDateString(),
+        ]);
     }
 
     // =====================================================================

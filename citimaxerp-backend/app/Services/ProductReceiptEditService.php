@@ -4,7 +4,6 @@ namespace App\Services;
 
 use App\Models\InventoryBatch;
 use App\Models\InventoryMovement;
-use App\Models\OrderDispatch;
 use App\Models\Product;
 use App\Models\ProductReceipt;
 use App\Models\ProductReceiptItem;
@@ -35,6 +34,7 @@ class ProductReceiptEditService
     protected array $changes = [];
     /** @var array<string, true> */
     protected array $ordersToRecost = [];
+    protected array $creditNotesToRecost = [];
 
     /**
      * @param  array  $items  The receipt's lines as they should now be; a line with the id of an existing
@@ -48,6 +48,7 @@ class ProductReceiptEditService
     {
         $this->changes = [];
         $this->ordersToRecost = [];
+        $this->creditNotesToRecost = [];
         $old = ProductReceiptItem::with(['product:id,name', 'variant:id,name'])
             ->where('product_receipt_id', $receipt->id)->get()->keyBy('id');
 
@@ -236,6 +237,9 @@ class ProductReceiptEditService
             if ($m->reference_type === 'order' && $m->reference_id) {
                 $this->ordersToRecost[$m->reference_id] = true;
             }
+            if ($m->reference_type === 'credit_note' && $m->reference_id) {
+                $this->creditNotesToRecost[$m->reference_id] = true;
+            }
         }
     }
 
@@ -309,16 +313,20 @@ class ProductReceiptEditService
     protected function recostDispatches(): void
     {
         $orderIds = array_keys($this->ordersToRecost);
-        if (!$orderIds) {
+        $noteIds = array_keys($this->creditNotesToRecost);
+        if (!$orderIds && !$noteIds) {
             return;
         }
-        DB::afterCommit(function () use ($orderIds) {
+        // Cost of Sales sits on the order (and the credit notes that brought goods back) since 16/12/2026.
+        DB::afterCommit(function () use ($orderIds, $noteIds) {
             $ledger = app(LedgerPostingService::class);
-            foreach (OrderDispatch::whereIn('order_id', $orderIds)->get() as $dispatch) {
+            $docs = \App\Models\Order::whereIn('id', $orderIds)->get()
+                ->concat(\App\Models\CreditNote::whereIn('id', $noteIds)->get());
+            foreach ($docs as $doc) {
                 try {
-                    $ledger->syncDispatch($dispatch);
+                    $ledger->syncModel($doc);
                 } catch (\Throwable $e) {
-                    \Illuminate\Support\Facades\Log::error('Re-costing dispatch after receipt edit failed', ['dispatch_id' => $dispatch->id, 'error' => $e->getMessage()]);
+                    \Illuminate\Support\Facades\Log::error('Re-costing sale after receipt edit failed', ['id' => $doc->id, 'error' => $e->getMessage()]);
                 }
             }
         });

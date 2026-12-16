@@ -117,6 +117,7 @@ class OrderStockService
 
             $order->stock_deducted_at = now();
             $order->saveQuietly();
+            $this->postCost($order);
         });
     }
 
@@ -150,7 +151,14 @@ class OrderStockService
 
             $order->stock_deducted_at = null;
             $order->saveQuietly();
+            $this->postCost($order);
         });
+    }
+
+    // Cost of Sales follows the stock (saveQuietly fires no observer): posted once this commits.
+    protected function postCost(Order $order): void
+    {
+        app(\App\Observers\LedgerSyncObserver::class)->saved($order);
     }
 
     // Stamp real FEFO allocations onto invoice lines (replaces any preview data).

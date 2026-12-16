@@ -86,6 +86,7 @@ class AppServiceProvider extends ServiceProvider
             ProductReceiptItem::class,
             \App\Models\OrderDispatch::class,
             \App\Models\OrderDispatchItem::class,
+            \App\Models\Order::class,
             \App\Models\SupplierPayment::class,
             \App\Models\AccountsPayable::class,
             \App\Models\DeliveryInvoice::class,
