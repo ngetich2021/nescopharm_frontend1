@@ -850,7 +850,10 @@ class EtimsProvider implements TaxComplianceProvider
             'receipt_type_code' => 'R',
             // A credit note carries the payment type of the sale it reverses.
             'payment_type_code' => self::paymentTypeCode($originalInvoice),
-            'returned_date' => optional($creditNote->invoice_date)->format('Y-m-d'),
+            // DigiTax requires "return_date" (CN-0033 was refused 17/12/2026 for sending only
+            // "returned_date"); the old name is kept alongside, as DigiTax ignores unknown fields.
+            'return_date' => ($creditNote->invoice_date ?? now())->format('Y-m-d'),
+            'returned_date' => ($creditNote->invoice_date ?? now())->format('Y-m-d'),
             'sale_id' => $originalInvoice->etims_sale_id,
             'original_trader_invoice_number' => $originalInvoice->etims_trader_invoice_number
                 ?: $originalInvoice->invoice_number,
