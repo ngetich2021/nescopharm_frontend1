@@ -423,6 +423,15 @@ class FinancialStatementService
                 'is_contra' => $acc['is_contra'],
                 'amount' => round($acc['balance'], 2),
             ];
+            // An account carried on the opposite side to its section (e.g. a debit-side VAT
+            // account under liabilities) reduces that section. Accumulated depreciation keeps
+            // its own line below; everything else is shown and summed signed.
+            $signed = $acc['is_contra'] ? -$acc['balance'] : $acc['balance'];
+            $isFixed = $acc['type'] === 'asset' && in_array($acc['subtype'], ['fixed_asset', 'property_plant_equipment']);
+            if (!$isFixed) {
+                $row['amount'] = round($signed, 2);
+                $acc['balance'] = $signed;
+            }
 
             switch ($acc['type']) {
                 case 'asset':
