@@ -37,6 +37,7 @@ class AssistantTools
         'expenses_summary' => ['can_view_expenses_menu', 'can_view_finance_menu'],
         'purchase_orders' => ['can_view_purchase_orders_menu'],
         'cash_book' => ['can_view_bank_accounts', 'can_view_general_ledger'],
+        'financial_statements' => ['can_view_balance_sheet', 'can_view_trial_balance', 'can_view_income_statement', 'can_view_financial_reports', 'can_view_general_ledger'],
         'depreciation_journal' => ['can_view_assets', 'can_view_assets_menu', 'can_view_journal_entries', 'can_view_general_ledger'],
     ];
 
@@ -128,6 +129,11 @@ class AssistantTools
                 'book' => ['type' => 'string', 'description' => 'Which book: "bank" or "cash" (or an account code). Leave out for just the balances of all books.'],
                 'limit' => ['type' => 'integer', 'description' => 'Max entries listed (default 15, max 50)'],
             ], []],
+            'financial_statements' => ['Finance > Reports from the ledger: Balance Sheet (assets, liabilities, Capital Account, Profit & Loss A/c, and whether it balances), Trial Balance (every account\'s Dr/Cr balance and the difference) or Profit & Loss / Income Statement (sales, cost of sales, gross profit, expenses by account, net profit). Use it for "balance sheet", "trial balance", "is it balancing", "profit and loss", "income statement", "net profit", "how much did we make". Balance sheet and trial balance are as at date_to; profit & loss covers date_from to date_to.', [
+                'report' => ['type' => 'string', 'enum' => ['balance_sheet', 'trial_balance', 'profit_and_loss'], 'description' => 'Which report'],
+                'date_from' => ['type' => 'string', 'description' => 'Profit & loss start YYYY-MM-DD (default: 1 January this year)'],
+                'date_to' => ['type' => 'string', 'description' => 'As-at / end date YYYY-MM-DD (default: today)'],
+            ], ['report']],
             'depreciation_journal' => ['Monthly depreciation journal (DEP/YYYY/MM) for one month: charge per asset class, opening/closing accumulated depreciation, NBV, whether it is posted (entry no.), failed checks and the months not posted yet. Use for "depreciation for November", "has depreciation been posted", "accumulated depreciation".', [
                 'month' => ['type' => 'string', 'description' => 'Month as YYYY-MM (default: this month)'],
             ], []],
@@ -950,6 +956,68 @@ class AssistantTools
             'gl_vs_register_difference' => $d['reconciliation']['totals']['difference'],
             'screen' => '/assets?tab=journal',
         ];
+    }
+
+    protected function financial_statements(array $args): array
+    {
+        $tz = 'Africa/Nairobi';
+        $to = !empty($args['date_to']) ? Carbon::parse($args['date_to'], $tz)->toDateString() : now($tz)->toDateString();
+        $from = !empty($args['date_from']) ? Carbon::parse($args['date_from'], $tz)->toDateString() : Carbon::parse($to)->startOfYear()->toDateString();
+        $fs = (new \App\Services\FinancialStatementService)->forCompany($this->companyId);
+        $rows = fn ($accounts) => array_values(array_map(fn ($a) => [
+            'code' => $a['account_id'] ? $a['account_code'] : '',
+            'account' => $a['account_name'],
+            'amount' => self::money($a['amount']),
+        ], $accounts ?? []));
+        $date = fn ($d) => Carbon::parse($d)->format('d/m/Y');
+
+        switch ($args['report'] ?? 'balance_sheet') {
+            case 'trial_balance':
+                $tb = $fs->getTrialBalance($to);
+                return [
+                    'report' => 'Trial Balance as at ' . $date($to),
+                    'accounts' => array_map(fn ($a) => ['code' => $a['account_code'], 'account' => $a['account_name'], 'debit' => $a['debit_balance'], 'credit' => $a['credit_balance']], $tb['accounts']),
+                    'total_debit' => $tb['totals']['total_debits'],
+                    'total_credit' => $tb['totals']['total_credits'],
+                    'difference' => $tb['totals']['difference'],
+                    'balanced' => $tb['totals']['is_balanced'],
+                    'screen' => '/finance/trial-balance',
+                ];
+            case 'profit_and_loss':
+                $is = $fs->getIncomeStatement($from, $to)['sections'];
+                return [
+                    'report' => 'Profit & Loss ' . $date($from) . ' to ' . $date($to),
+                    'sales' => $rows($is['revenue']['accounts']), 'total_sales' => $is['revenue']['total'],
+                    'cost_of_sales' => $rows($is['cost_of_goods_sold']['accounts']), 'total_cost_of_sales' => $is['cost_of_goods_sold']['total'],
+                    'gross_profit' => $is['gross_profit'],
+                    'expenses' => $rows($is['operating_expenses']['accounts']), 'total_expenses' => $is['operating_expenses']['total'],
+                    'other_income' => $is['other_income']['total'], 'other_expenses' => $is['other_expenses']['total'],
+                    'net_profit' => $is['net_income'],
+                    'screen' => '/finance/reports/income-statement',
+                ];
+            default:
+                $bs = $fs->getBalanceSheet($to);
+                $a = $bs['sections']['assets'];
+                $l = $bs['sections']['liabilities'];
+                $e = $bs['sections']['equity'];
+                return [
+                    'report' => 'Balance Sheet as at ' . $date($to),
+                    'current_assets' => $rows($a['current_assets']['accounts']), 'total_current_assets' => $a['current_assets']['total'],
+                    'fixed_assets' => $rows($a['fixed_assets']['accounts']), 'fixed_assets_cost' => $a['fixed_assets']['total_gross'],
+                    'accumulated_depreciation' => $a['fixed_assets']['accumulated_depreciation'], 'fixed_assets_net' => $a['fixed_assets']['total_net'],
+                    'other_assets' => $rows($a['other_assets']['accounts']),
+                    'total_assets' => $bs['validation']['total_assets'],
+                    'current_liabilities' => $rows($l['current_liabilities']['accounts']),
+                    'loans' => $rows($l['long_term_liabilities']['accounts']),
+                    'other_liabilities' => $rows($l['other_liabilities']['accounts']),
+                    'total_liabilities' => $l['total_liabilities'],
+                    'capital_and_profit' => $rows($e['accounts']), 'total_capital_and_profit' => $e['total'],
+                    'total_liabilities_and_capital' => $bs['validation']['total_liabilities_and_equity'],
+                    'difference' => $bs['validation']['difference'],
+                    'balanced' => $bs['validation']['is_balanced'],
+                    'screen' => '/finance/reports/balance-sheet',
+                ];
+        }
     }
 
     protected function purchase_orders(array $args): array
