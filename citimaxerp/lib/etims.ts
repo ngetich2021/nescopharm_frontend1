@@ -241,6 +241,10 @@ export interface EtimsInvoiceDocument {
   }[]
   tax_summary: { rate: string; taxable: number; tax: number; total: number }[]
   totals: { taxable: number; tax: number; total: number }
+  // Credit notes only: the invoice it reverses and why.
+  credit_note_id?: string
+  reason?: string | null
+  original_invoice?: { id: string; number: string; cu_invoice_number: string | null } | null
 }
 
 export const getEtimsInvoiceDocument = (invoiceId: string) =>
@@ -251,6 +255,10 @@ export const forceUnlockEtimsInvoice = (invoiceId: string) =>
 
 export const getEtimsCreditNoteStatus = (creditNoteId: string) =>
   apiCall<EtimsInvoiceStatus>(`/etims/credit-notes/${creditNoteId}/status`, "GET", undefined, true)
+
+// The credit note as KRA prints it (sales/credit-notes/[id]/etims).
+export const getEtimsCreditNoteDocument = (creditNoteId: string) =>
+  apiCall<EtimsInvoiceDocument>(`/etims/credit-notes/${creditNoteId}/document`, "GET", undefined, true)
 
 export const retryEtimsCreditNote = (creditNoteId: string) =>
   apiCall<{ queued: boolean }>(`/etims/credit-notes/${creditNoteId}/retry`, "POST", {}, true)

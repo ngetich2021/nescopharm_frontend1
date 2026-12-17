@@ -1216,6 +1216,7 @@ Route::middleware('auth:sanctum')->prefix('etims')->group(function () {
     Route::post('/invoices/{invoiceId}/force-unlock', [App\Http\Controllers\Etims\EtimsInvoiceController::class, 'forceUnlock']);
     Route::get('/credit-notes/{creditNoteId}/status', [App\Http\Controllers\Etims\EtimsInvoiceController::class, 'creditNoteStatus']);
     Route::post('/credit-notes/{creditNoteId}/retry', [App\Http\Controllers\Etims\EtimsInvoiceController::class, 'retryCreditNote']);
+    Route::get('/credit-notes/{creditNoteId}/document', [App\Http\Controllers\Etims\EtimsCatalogueController::class, 'creditNoteDocument']);
 
     Route::get('/supplier-receipts', [App\Http\Controllers\Etims\EtimsSupplierReceiptController::class, 'index']);
     Route::post('/supplier-receipts', [App\Http\Controllers\Etims\EtimsSupplierReceiptController::class, 'store']);

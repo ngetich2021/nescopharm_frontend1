@@ -5,11 +5,13 @@ namespace App\Http\Controllers\Etims;
 use App\Http\Controllers\Controller;
 use App\Models\ActivityLog;
 use App\Models\CompanyEtimsConfig;
+use App\Models\CreditNote;
 use App\Models\Etims\EtimsItemRegistration;
 use App\Models\Invoice;
 use App\Models\Product;
 use App\Services\TaxCompliance\EtimsProductCodeService;
 use App\Services\TaxCompliance\EtimsTaxType;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -126,14 +128,60 @@ class EtimsCatalogueController extends Controller
         $invoice = Invoice::with(['customer', 'lineItems.product', 'company'])
             ->where('company_id', $companyId)
             ->findOrFail($invoiceId);
+
+        return response()->json($this->etimsDocument($invoice, $companyId, (string) $invoice->invoice_number));
+    }
+
+    /**
+     * A credit note raised on eTIMS, laid out like KRA's eTIMS credit note: the same as the
+     * invoice's page plus the original invoice it reverses (our number and its CU invoice number).
+     */
+    public function creditNoteDocument(Request $request, string $creditNoteId): JsonResponse
+    {
+        $companyId = $this->resolveActiveCompanyId();
+        $role = $request->user()->role;
+        abort_unless($role && collect(['can_view_invoices', 'can_manage_system', 'can_manage_company'])->contains(fn ($p) => $role->hasPermission($p)), 403, 'Unauthorized');
+
+        $note = CreditNote::where('company_id', $companyId)->findOrFail($creditNoteId);
+        // Queued at KRA: ask eTIMS for the result, as the credit note's status check does.
+        if ($note->etims_status === 'submitted' && $note->etims_sale_id) {
+            try {
+                app(\App\Services\TaxCompliance\EtimsCreditNoteService::class)->refresh($note);
+            } catch (\Throwable) {
+                // Stays submitted; the page asks again in a few seconds.
+            }
+        }
+        $note = CreditNote::with(['customer', 'lineItems.product', 'company', 'invoice'])
+            ->where('company_id', $companyId)
+            ->findOrFail($creditNoteId);
+        $original = $note->invoice;
+        $originalCu = $original?->etims_invoice_number;
+        if ($originalCu !== null && !str_contains((string) $originalCu, '/') && $original?->etims_serial_number) {
+            $originalCu = $original->etims_serial_number.'/'.$originalCu;
+        }
+
+        return response()->json($this->etimsDocument($note, $companyId, (string) $note->credit_note_number) + [
+            'credit_note_id' => $note->id,
+            'reason' => $note->reason ?? null,
+            'original_invoice' => $original ? [
+                'id' => $original->id,
+                'number' => $original->invoice_number,
+                'cu_invoice_number' => $originalCu,
+            ] : null,
+        ]);
+    }
+
+    /** What the eTIMS page prints for a signed (or about to be sent) invoice or credit note. */
+    private function etimsDocument(Model $doc, string $companyId, string $number): array
+    {
         $config = CompanyEtimsConfig::query()->where('company_id', $companyId)->notSuperseded()->latest()->first();
-        $registrations = $this->registrationsFor($companyId, $invoice->lineItems->pluck('product_id')->filter());
+        $registrations = $this->registrationsFor($companyId, $doc->lineItems->pluck('product_id')->filter());
 
         // KRA's rows, in the order its invoice prints them.
         $summaryRows = ['B' => '16%', 'E' => '8%', 'C' => '0%', 'A' => 'Ex.', 'D' => 'Non-VAT'];
         $summary = array_fill_keys(array_keys($summaryRows), ['taxable' => 0.0, 'tax' => 0.0, 'total' => 0.0]);
 
-        $lines = $invoice->lineItems->map(function ($line) use ($registrations, &$summary) {
+        $lines = $doc->lineItems->map(function ($line) use ($registrations, &$summary) {
             $type = EtimsTaxType::forLine($line);
             $profiles = $registrations->get($line->product_id, collect());
             $registration = $profiles->firstWhere('tax_type_code', $type) ?? $profiles->first();
@@ -162,11 +210,11 @@ class EtimsCatalogueController extends Controller
         // Once signed, the lines and tax summary are KRA's own record of the sale (tax class and
         // KRA item code as KRA holds them), read back from DigiTax; ours only if it can't be reached.
         $source = 'system';
-        $sale = $invoice->etims_status === 'completed' ? $this->signedSale($config, $invoice) : null;
+        $sale = $doc->etims_status === 'completed' ? $this->signedSale($config, $doc) : null;
         if ($sale && !empty($sale['item_list'])) {
             $source = 'kra';
             $summary = array_fill_keys(array_keys($summaryRows), ['taxable' => 0.0, 'tax' => 0.0, 'total' => 0.0]);
-            $descriptions = $invoice->lineItems->pluck('description')->values();
+            $descriptions = $doc->lineItems->pluck('description')->values();
             $lines = collect($sale['item_list'])->values()->map(function ($item, $i) use (&$summary, $descriptions) {
                 $type = strtoupper((string) ($item['tax_type_code'] ?? 'D'));
                 $tax = round((float) ($item['tax_amount'] ?? 0), 2);
@@ -201,34 +249,34 @@ class EtimsCatalogueController extends Controller
             $summaryOut[] = ['rate' => $label] + array_map(fn ($v) => round($v, 2), $summary[$type]);
         }
 
-        $receiptDate = trim(($invoice->etims_receipt_date ?? '').' '.($invoice->etims_receipt_time ?? ''));
+        $receiptDate = trim(($doc->etims_receipt_date ?? '').' '.($doc->etims_receipt_time ?? ''));
         // KRA prints the CU invoice number as SCU ID / invoice count (KRACU0200099406/423);
         // DigiTax returns the two apart.
-        $cuNumber = $invoice->etims_invoice_number;
-        if ($cuNumber !== null && !str_contains((string) $cuNumber, '/') && $invoice->etims_serial_number) {
-            $cuNumber = $invoice->etims_serial_number.'/'.$cuNumber;
+        $cuNumber = $doc->etims_invoice_number;
+        if ($cuNumber !== null && !str_contains((string) $cuNumber, '/') && $doc->etims_serial_number) {
+            $cuNumber = $doc->etims_serial_number.'/'.$cuNumber;
         }
 
-        return response()->json([
-            'invoice_id' => $invoice->id,
-            'invoice_number' => $invoice->invoice_number,
-            'etims_status' => $invoice->etims_status,
-            'etims_last_error' => $invoice->etims_last_error,
+        return [
+            'invoice_id' => $doc->id,
+            'invoice_number' => $number,
+            'etims_status' => $doc->etims_status,
+            'etims_last_error' => $doc->etims_last_error,
             'environment' => $config?->environment,
             // 'kra': lines and summary as KRA recorded them; 'system': from this invoice.
             'source' => $source,
-            'seller' => ['pin' => $config?->kra_pin, 'name' => $invoice->company?->name],
+            'seller' => ['pin' => $config?->kra_pin, 'name' => $doc->company?->name],
             'buyer' => [
-                'pin' => trim((string) $invoice->customer?->pin_number) ?: null,
-                'name' => $invoice->customer ? ($invoice->customer->business_name ?: $invoice->customer->name) : null,
+                'pin' => trim((string) $doc->customer?->pin_number) ?: null,
+                'name' => $doc->customer ? ($doc->customer->business_name ?: $doc->customer->name) : null,
             ],
             'cu_invoice_number' => $cuNumber,
-            'receipt_number' => $invoice->etims_receipt_number,
-            'date' => $receiptDate !== '' ? $receiptDate : ($invoice->etims_synced_at?->format('d/m/Y H:i:s')),
-            'scu_id' => $invoice->etims_serial_number,
-            'internal_data' => $invoice->etims_internal_data,
-            'receipt_signature' => $invoice->etims_signature,
-            'qr_url' => $invoice->etims_qr_url,
+            'receipt_number' => $doc->etims_receipt_number,
+            'date' => $receiptDate !== '' ? $receiptDate : ($doc->etims_synced_at?->format('d/m/Y H:i:s')),
+            'scu_id' => $doc->etims_serial_number,
+            'internal_data' => $doc->etims_internal_data,
+            'receipt_signature' => $doc->etims_signature,
+            'qr_url' => $doc->etims_qr_url,
             'lines' => $lines,
             'tax_summary' => $summaryOut,
             'totals' => [
@@ -236,11 +284,11 @@ class EtimsCatalogueController extends Controller
                 'tax' => round(array_sum(array_column($summary, 'tax')), 2),
                 'total' => round(array_sum(array_column($summary, 'total')), 2),
             ],
-        ]);
+        ];
     }
 
     /** The signed sale as DigiTax holds it (GET /sales/{id}), or null when it can't be read. */
-    private function signedSale(?CompanyEtimsConfig $config, Invoice $invoice): ?array
+    private function signedSale(?CompanyEtimsConfig $config, Model $invoice): ?array
     {
         if (!$config || !$invoice->etims_sale_id || !$config->hasApiKey()) {
             return null;

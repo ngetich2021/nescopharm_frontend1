@@ -71,6 +71,7 @@ import {
   HandCoins,
   Loader2,
   ReceiptText,
+  ShieldCheck,
   Wallet,
 } from "lucide-react"
 
@@ -660,6 +661,14 @@ export default function CreditNoteDetailPage() {
                   <FileText className="h-4 w-4 mr-2" />
                   Credit Note (Print / Download)
                 </Button>
+
+                {/* Signed by KRA: its eTIMS credit note, printed and downloaded like the eTIMS invoice. */}
+                {creditNote.etims_status === "completed" && (
+                  <Button variant="outline" onClick={() => router.push(`/sales/credit-notes/${creditNote.id}/etims`)}>
+                    <ShieldCheck className="h-4 w-4 mr-2" />
+                    eTIMS Credit Note (Print / Download)
+                  </Button>
+                )}
 
                 {canIssue && (
                   <Button onClick={handleIssue} disabled={isIssuing}>

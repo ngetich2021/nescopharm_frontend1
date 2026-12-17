@@ -43,6 +43,7 @@ import {
   Eye,
   Edit,
   Trash2,
+  ShieldCheck,
 } from "lucide-react"
 import { toast } from "@/components/ui/use-toast"
 import {
@@ -237,6 +238,15 @@ export function CreditNotesTable({ initialCreditNotes = [] }: CreditNotesTablePr
             <Download className="h-4 w-4 mr-2" />
             Credit Note (Print / Download)
           </DropdownMenuItem>
+          {creditNote.etims_status === "completed" && (
+            <DropdownMenuItem onClick={(event) => {
+              event.stopPropagation()
+              router.push(`/sales/credit-notes/${creditNote.id}/etims?download=pdf`)
+            }}>
+              <ShieldCheck className="h-4 w-4 mr-2" />
+              Download eTIMS credit note
+            </DropdownMenuItem>
+          )}
 
           {creditNote.status === "draft" && (
             <>
