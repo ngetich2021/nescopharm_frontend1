@@ -110,6 +110,11 @@ class EtimsCreditNoteService
             );
         }
 
+        // The lock was set on a separate lockForUpdate copy: reload this one, or the closing
+        // update sees etims_lock_state null -> null as no change and never releases the lock
+        // (CN-0033 stayed "locked" after failing on 17/12/2026, so Retry was refused).
+        $creditNote->refresh();
+
         $adapter = $this->invoiceAdapter($creditNote->fresh(['lineItems.product', 'customer']));
         try {
             $result = $provider->submitCreditNote($company, $original, $adapter, $clientRequestId);
